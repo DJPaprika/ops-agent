@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpsAgent · 运维安全日志控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true">OA</div>
+        <div class="brand-text">
+          <h1>OpsAgent</h1>
+          <p>本地运维 · 安全日志分析</p>
+        </div>
+      </header>
+
+      <section class="panel status-panel">
+        <div class="status-row">
+          <span class="status-label">LLM 状态</span>
+          <span class="badge badge-muted" id="llm-badge">
+            <span class="dot"></span><span id="llm-text">检测中…</span>
+          </span>
+        </div>
+        <div class="status-row">
+          <span class="status-label">已注册工具</span>
+          <button class="link-button" id="tools-button" type="button">
+            <span id="tools-count">–</span> 个 · 查看
+          </button>
+        </div>
+      </section>
+
+      <button class="primary-button" id="new-session-button" type="button">+ 新建会话</button>
+
+      <section class="panel session-panel">
+        <h2 class="panel-title">会话历史</h2>
+        <ul class="session-list" id="session-list">
+          <li class="empty-hint">暂无会话</li>
+        </ul>
+      </section>
+
+      <section class="panel prompt-panel">
+        <h2 class="panel-title">快速演示</h2>
+        <button class="prompt-card" type="button" data-prompt="请分析 sample_data/endpoint_alerts.jsonl 中的终端安全告警，重点排查违规外联和未闭环项，并生成一份白班值班日报。">
+          <span class="prompt-title">分析护网终端告警并出值班日报</span>
+          <span class="prompt-desc">JSONL 告警 · 违规外联 · 未闭环项</span>
+        </button>
+        <button class="prompt-card" type="button" data-prompt="请统计 sample_data/av_daily.csv 的病毒木马查杀情况，列出未修复项和 TOP 主机。">
+          <span class="prompt-title">核查病毒查杀日报 CSV</span>
+          <span class="prompt-desc">查杀统计 · 未修复项 · TOP 主机</span>
+        </button>
+        <button class="prompt-card" type="button" data-prompt="请检查当前系统运行状态，并在允许目录中搜索所有示例数据文件。">
+          <span class="prompt-title">巡检本机状态与目录文件</span>
+          <span class="prompt-desc">系统健康 · 允许目录 · 文件检索</span>
+        </button>
+      </section>
+
+      <footer class="sidebar-footer">只读工具 · 路径白名单 · 本地运行</footer>
+    </aside>
+
+    <main class="chat-area">
+      <header class="chat-header">
+        <button class="icon-button menu-button" id="menu-button" type="button" aria-label="切换侧栏">☰</button>
+        <div class="chat-title">
+          <h2 id="chat-title">新会话</h2>
+          <p id="chat-subtitle">选择左侧演示指令，或直接描述你的运维分析需求</p>
+        </div>
+        <span class="badge badge-live"><span class="dot"></span>SSE</span>
+      </header>
+
+      <div class="message-stream" id="message-stream">
+        <div class="welcome-card">
+          <h3>运维与安全日志分析助手</h3>
+          <p>我会先调用只读工具获取可验证的事实，再给出结论；不会编造指标或日志内容。</p>
+          <ul>
+            <li>支持 JSONL / CSV 告警统计与值班日报生成</li>
+            <li>支持系统健康巡检与允许目录内文件检索</li>
+            <li>所有工具只读，路径限制在白名单目录内</li>
+          </ul>
+        </div>
+      </div>
+
+      <form class="composer" id="composer">
+        <textarea id="message-input" rows="1" placeholder="描述你的分析需求，Enter 发送，Shift+Enter 换行"></textarea>
+        <button class="primary-button send-button" id="send-button" type="submit">发送</button>
+      </form>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="tools-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tools-modal-title">
+      <header class="modal-header">
+        <h2 id="tools-modal-title">已注册工具</h2>
+        <button class="icon-button" id="tools-close" type="button" aria-label="关闭">×</button>
+      </header>
+      <div class="modal-body" id="tools-body">
+        <p class="empty-hint">加载中…</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

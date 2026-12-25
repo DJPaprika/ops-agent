@@ -1,0 +1,11 @@
+timestamp,host,ip,alert_type,severity,virus_name,source_path,status
+2026-03-02 08:12:33,KM-IV-PC012,10.12.34.12,病毒木马查杀,高,Trojan.Win32.Emotet,C:\Users\zhang.san\Downloads\invoice_20260302.doc,已闭环
+2026-03-02 08:47:10,KM-IV-PC031,10.12.34.31,病毒木马查杀,中,Worm.Win32.AutoRun,E:\autorun.inf,已闭环
+2026-03-02 09:20:55,KM-V-SRV004,10.12.60.4,病毒木马查杀,高,Backdoor.Win32.Cobalt,D:\share\ops\tools\svc_update.exe,已修复
+2026-03-02 10:05:18,KM-IV-PC018,10.12.34.18,病毒木马查杀,中,Adware.Win32.Bundler,C:\Users\li.si\AppData\Local\Temp\setup.tmp,已闭环
+2026-03-02 11:33:42,KM-IV-PC045,10.12.34.45,病毒木马查杀,高,Trojan.Win32.Agent,C:\Users\wang.wu\Documents\报销单.exe,处理中
+2026-03-02 13:18:07,KM-V-SRV002,10.12.60.2,病毒木马查杀,低,Adware.JS.Popunder,D:\www\static\js\banner.js,已闭环
+2026-03-02 14:52:29,KM-IV-PC007,10.12.34.7,病毒木马查杀,中,Trojan.Win32.Downloader,C:\Users\zhao.liu\Desktop\驱动精灵.exe,未闭环
+2026-03-02 16:07:51,KM-IV-PC022,10.12.34.22,病毒木马查杀,低,Worm.Win32.Dorkbot,C:\Users\chen.qi\AppData\Roaming\update\run.dll,已闭环
+2026-03-02 18:26:14,KM-V-SRV009,10.12.60.9,病毒木马查杀,高,Backdoor.Win32.Remcos,D:\backup\mail\attachment.zip,已修复
+2026-03-02 20:41:36,KM-IV-PC058,10.12.34.58,病毒木马查杀,中,Trojan.Win32.Scar,C:\Users\sun.ba\Downloads\driver_pack.rar,未闭环

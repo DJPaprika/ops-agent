@@ -1,0 +1,16 @@
+[llm]
+base_url = "http://127.0.0.1:8080/v1"
+api_key = "local"
+model = "Qwen3.5-9B"
+temperature = 0.2
+timeout_seconds = 120.0
+
+[agent]
+max_steps = 6
+max_obs_chars = 4000
+allowed_roots = ["sample_data", "logs"]
+
+[server]
+host = "127.0.0.1"
+port = 8090
+db_path = "logs/ops_agent.db"

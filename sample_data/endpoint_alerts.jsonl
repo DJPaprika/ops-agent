@@ -1,0 +1,12 @@
+{"timestamp": "2026-03-02 08:41:12", "host": "KM-IV-PC012", "ip": "10.12.34.12", "alert_type": "违规外联", "severity": "高", "status": "未闭环", "detail": "终端检测到通过手机热点访问互联网，目标地址 203.0.113.24:443，已触发外联阻断策略但未确认责任人"}
+{"timestamp": "2026-03-02 09:15:37", "host": "KM-IV-PC031", "ip": "10.12.34.31", "alert_type": "违规外联", "severity": "高", "status": "处理中", "detail": "终端同时连接内网与 4G 上网卡，检测到 DNS 请求发往 114.114.114.114，已通知使用人现场确认"}
+{"timestamp": "2026-03-02 10:02:55", "host": "KM-V-SRV004", "ip": "10.12.60.4", "alert_type": "病毒木马查杀", "severity": "高", "status": "已闭环", "detail": "文件服务器共享目录发现 Trojan.Win32.Emotet，已隔离并完成全盘扫描，未发现横向扩散"}
+{"timestamp": "2026-03-02 11:27:08", "host": "KM-IV-PC018", "ip": "10.12.34.18", "alert_type": "病毒木马查杀", "severity": "中", "status": "已闭环", "detail": "U盘接入后查杀出 Worm.Win32.AutoRun，已清除并禁用该U盘自动运行"}
+{"timestamp": "2026-03-02 13:05:44", "host": "KM-V-SRV002", "ip": "10.12.60.2", "alert_type": "双网卡告警", "severity": "中", "status": "未闭环", "detail": "服务器检测到两块网卡同时启用，其中一块连接非授权网段 192.168.99.0/24，需核实用途"}
+{"timestamp": "2026-03-02 14:33:19", "host": "KM-IV-PC007", "ip": "10.12.34.7", "alert_type": "绕过准入认证", "severity": "高", "status": "处理中", "detail": "终端修改注册表禁用准入客户端后接入办公网，已定位到注册表项并推送修复策略"}
+{"timestamp": "2026-03-02 15:48:02", "host": "KM-IV-PC045", "ip": "10.12.34.45", "alert_type": "病毒木马查杀", "severity": "中", "status": "已闭环", "detail": "邮件附件释放 Backdoor.Win32.Remcos，已阻断发件域名并清理终端"}
+{"timestamp": "2026-03-02 16:12:30", "host": "KM-V-SRV009", "ip": "10.12.60.9", "alert_type": "双网卡告警", "severity": "低", "status": "已闭环", "detail": "运维调试临时启用第二块网卡，调试结束后已关闭，确认为正常变更"}
+{"timestamp": "2026-03-02 17:26:41", "host": "KM-IV-PC022", "ip": "10.12.34.22", "alert_type": "违规外联", "severity": "中", "status": "处理中", "detail": "终端安装第三方代理软件绕过网关审计，已卸载代理并核查访问记录"}
+{"timestamp": "2026-03-02 18:40:15", "host": "KM-IV-PC012", "ip": "10.12.34.12", "alert_type": "病毒木马查杀", "severity": "低", "status": "已闭环", "detail": "浏览器缓存目录发现 Adware.Win32.Bundler，已清除，无实际危害"}
+{"timestamp": "2026-03-02 19:55:03", "host": "KM-V-SRV004", "ip": "10.12.60.4", "alert_type": "绕过准入认证", "severity": "中", "status": "未闭环", "detail": "服务器网卡MAC与准入登记信息不一致，疑似更换网卡未报备，需网络组复核"}
+{"timestamp": "2026-03-02 21:08:57", "host": "KM-IV-PC058", "ip": "10.12.34.58", "alert_type": "双网卡告警", "severity": "低", "status": "处理中", "detail": "笔记本扩展坞网卡与外置无线网卡同时在线，已提示用户断开非必要连接"}
