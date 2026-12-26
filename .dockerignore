@@ -1,0 +1,14 @@
+.git
+.gitignore
+logs
+tmp
+docs/demo
+scripts
+__pycache__
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.venv
+.dsh-scratch

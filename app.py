@@ -54,7 +54,11 @@ def _is_under_any_root(target: Path, roots: list[Path]) -> bool:
     return False
 
 
-def build_application(config: dict[str, Any], port_override: int | None = None) -> tuple[Any, str, int]:
+def build_application(
+    config: dict[str, Any],
+    port_override: int | None = None,
+    host_override: str | None = None,
+) -> tuple[Any, str, int]:
     """按配置装配 LLM、存储、工具、告警接入与引擎，返回 (server, host, port)。"""
     ensure_local_no_proxy()
     llm_section = config.get("llm") or {}
@@ -128,8 +132,18 @@ def build_application(config: dict[str, Any], port_override: int | None = None) 
         max_obs_chars=int(agent_section.get("max_obs_chars", 4000)),
     )
 
-    host = str(server_section.get("host", "127.0.0.1"))
-    port = int(port_override if port_override is not None else server_section.get("port", 8090))
+    host = str(
+        host_override
+        if host_override is not None
+        else (os.environ.get("OPS_AGENT_HOST") or server_section.get("host", "127.0.0.1"))
+    ).strip() or "127.0.0.1"
+    env_port = os.environ.get("OPS_AGENT_PORT")
+    if port_override is not None:
+        port = int(port_override)
+    elif env_port is not None and env_port.strip() != "":
+        port = int(env_port)
+    else:
+        port = int(server_section.get("port", 8090))
     server = create_server(
         host,
         port,
@@ -146,6 +160,7 @@ def build_application(config: dict[str, Any], port_override: int | None = None) 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="OpsAgent 本地运维安全日志分析控制台")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="配置文件路径（默认 config.toml）")
+    parser.add_argument("--host", default=None, help="覆盖配置中的监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=None, help="覆盖配置中的服务端口")
     return parser.parse_args(argv)
 
@@ -163,7 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        server, host, port = build_application(config, port_override=args.port)
+        server, host, port = build_application(
+            config,
+            port_override=args.port,
+            host_override=args.host,
+        )
     except Exception as exc:
         print(f"[错误] 初始化失败: {exc}", file=sys.stderr)
         return 1

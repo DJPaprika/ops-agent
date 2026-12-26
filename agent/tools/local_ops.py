@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -175,6 +176,173 @@ def _collect_windows_metrics(top_n: int) -> dict[str, Any]:
     return result
 
 
+def _read_linux_cpu_times(proc_root: Path) -> tuple[int, int] | None:
+    """读取 Linux `/proc/stat` 首行 CPU 时间片，返回 `(total, idle_plus_iowait)`。"""
+    stat_path = proc_root / "stat"
+    try:
+        with stat_path.open("r", encoding="utf-8", errors="ignore") as handle:
+            first_line = handle.readline().strip()
+    except OSError:
+        return None
+    if not first_line.startswith("cpu "):
+        return None
+    parts = first_line.split()[1:]
+    if len(parts) < 4:
+        return None
+    try:
+        values = [int(item) for item in parts]
+    except ValueError:
+        return None
+    total = sum(values)
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return total, idle
+
+
+def _parse_linux_meminfo(proc_root: Path) -> dict[str, float] | None:
+    """解析 Linux `/proc/meminfo`，输出与 Windows 同构的 MB 级内存字典。"""
+    meminfo_path = proc_root / "meminfo"
+    try:
+        content = meminfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    fields: dict[str, int] = {}
+    for line in content.splitlines():
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        tokens = raw_val.strip().split()
+        if not tokens:
+            continue
+        try:
+            fields[key.strip()] = int(tokens[0])
+        except ValueError:
+            continue
+    total_kb = fields.get("MemTotal")
+    if not total_kb or total_kb <= 0:
+        return None
+    avail_kb = fields.get("MemAvailable")
+    if avail_kb is None:
+        avail_kb = (
+            fields.get("MemFree", 0)
+            + fields.get("Buffers", 0)
+            + fields.get("Cached", 0)
+        )
+    avail_kb = max(0, min(avail_kb, total_kb))
+    total_mb = total_kb / 1024.0
+    free_mb = avail_kb / 1024.0
+    used_mb = max(total_mb - free_mb, 0.0)
+    return {
+        "total_mb": round(total_mb, 1),
+        "free_mb": round(free_mb, 1),
+        "used_mb": round(used_mb, 1),
+        "used_percent": round(used_mb / total_mb * 100.0, 1),
+    }
+
+
+def _collect_linux_processes(
+    proc_root: Path,
+    top_n: int,
+    clk_tck: float,
+) -> list[dict[str, Any]]:
+    """遍历 `/proc/<pid>` 采集 Top N 进程（按内存降序），不依赖外部 `ps` 命令。"""
+    procs: list[dict[str, Any]] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return procs
+
+    for entry in entries:
+        if not entry.name.isdigit() or not entry.is_dir():
+            continue
+        pid = int(entry.name)
+        name = ""
+        rss_kb = 0
+        cpu_seconds = 0.0
+
+        try:
+            name = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+
+        try:
+            status_text = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            for line in status_text.splitlines():
+                if not name and line.startswith("Name:"):
+                    name = line.split(":", 1)[1].strip()
+                elif line.startswith("VmRSS:"):
+                    tokens = line.split(":", 1)[1].strip().split()
+                    if tokens:
+                        rss_kb = int(tokens[0])
+        except (OSError, ValueError):
+            pass
+
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore").strip()
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                # 最后一个 ')' 之后的字段依次为 state(0), ppid(1), ..., utime(11), stime(12)
+                after = stat_text[rparen + 1 :].split()
+                if len(after) > 12:
+                    utime = int(after[11])
+                    stime = int(after[12])
+                    cpu_seconds = (utime + stime) / clk_tck
+        except (OSError, ValueError):
+            pass
+
+        if not name and rss_kb == 0:
+            continue
+        procs.append(
+            {
+                "name": name or str(pid),
+                "pid": pid,
+                "working_set_mb": round(rss_kb / 1024.0, 1),
+                "cpu_seconds": round(cpu_seconds, 1),
+            }
+        )
+
+    procs.sort(key=lambda item: (item["working_set_mb"], item["cpu_seconds"]), reverse=True)
+    return procs[:top_n]
+
+
+def _collect_linux_metrics(
+    top_n: int,
+    proc_root: Path = Path("/proc"),
+    sample_interval: float = 0.15,
+) -> dict[str, Any]:
+    """通过只读 Linux `/proc` 采集 CPU、内存与 Top 进程，兼容极简容器镜像。"""
+    result: dict[str, Any] = {}
+
+    if sample_interval > 0:
+        first = _read_linux_cpu_times(proc_root)
+        if first is not None:
+            time.sleep(sample_interval)
+            second = _read_linux_cpu_times(proc_root)
+            if second is not None:
+                total_delta = second[0] - first[0]
+                idle_delta = second[1] - first[1]
+                if total_delta > 0:
+                    busy_ratio = max(0.0, min(1.0, 1.0 - (idle_delta / total_delta)))
+                    result["cpu_load_percent"] = round(busy_ratio * 100.0, 1)
+
+    memory = _parse_linux_meminfo(proc_root)
+    if memory is not None:
+        result["memory"] = memory
+
+    clk_tck = 100.0
+    sysconf = getattr(os, "sysconf", None)
+    if callable(sysconf):
+        try:
+            clk_tck = float(sysconf("SC_CLK_TCK")) or 100.0
+        except (ValueError, OSError):
+            clk_tck = 100.0
+
+    top_processes = _collect_linux_processes(proc_root, top_n, clk_tck)
+    if top_processes:
+        result["top_processes"] = top_processes
+
+    return result
+
+
 def inspect_system_health(top_n: int = 5) -> dict[str, Any]:
     """采集平台、Python 版本、磁盘占用与 CPU/内存/Top 进程等只读健康信息。"""
     try:
@@ -224,8 +392,15 @@ def inspect_system_health(top_n: int = 5) -> dict[str, Any]:
                 "PowerShell 不可用或查询超时，仅返回平台与磁盘信息；"
                 "CPU/内存/进程数据缺失不影响其他检查"
             )
+    elif sys.platform.startswith("linux"):
+        metrics = _collect_linux_metrics(safe_top_n)
+        if metrics:
+            result.update(metrics)
+            result["note"] = "CPU/内存/进程数据来自只读 Linux /proc 采集"
+        else:
+            result["note"] = "Linux /proc 不可读，仅返回平台与磁盘信息"
     else:
-        result["note"] = "非 Windows 平台，仅返回平台与磁盘信息"
+        result["note"] = "非 Windows / Linux 平台，仅返回平台与磁盘信息"
 
     load_avg = getattr(os, "getloadavg", None)
     if callable(load_avg):

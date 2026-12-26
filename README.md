@@ -36,26 +36,55 @@
   `tool_call` / `tool_result` / `answer` / `done` / `error` 事件，前端边收边渲染。
 - **持久化**：每个会话、消息与工具调用记录都落在 SQLite，刷新页面可回看历史。
 
-## 快速开始
+## 快速开始（Quick Start）
 
-1. 启动本地模型服务（默认读取 `D:\workspace\tools\llm\models\Qwen3.5-9B-Q4_K_M.gguf`）：
+> **环境要求**：Python **3.11+**（零第三方依赖，无需 `pip install`），或安装 Docker。
 
+### 路径 1：使用公司网关 / 外部 API Key（最快，无需本地模型）
+
+直接启动控制台：
+
+```powershell
+# Windows PowerShell
+python app.py
+```
+
+```bash
+# Linux / macOS
+python3 app.py
+```
+
+打开 <http://127.0.0.1:8090>，点击左侧 **「模型 / 网关」→ 切换 / 配置**，选择 `公司网关 / API Key`，填入 Base URL、API Key 与模型名并点 **「保存并检测」** 即可（也可通过环境变量 `OPS_AGENT_LLM_*` 在启动前注入）。
+
+### 路径 2：Docker 一键运行（Windows / Linux 通用，推荐生产）
+
+```bash
+docker build -t ops-agent:local .
+docker run -d --name ops-agent -p 8090:8090 \
+  -e OPS_AGENT_INGEST_TOKEN="<YOUR_INGEST_TOKEN>" \
+  -v ops-agent-logs:/app/logs \
+  ops-agent:local
+```
+
+### 路径 3：纯离线本地模型（`llama.cpp` + GGUF，数据不出本机）
+
+1. 启动本地推理服务（默认监听 `127.0.0.1:8080`）：
    ```powershell
+   # Windows
    powershell -ExecutionPolicy Bypass -File .\start_llm.ps1
    ```
-
-   模型或可执行文件路径不同时，用 `-ModelPath` / `-ServerExe` 覆盖。
-
-2. 启动控制台：
-
-   ```powershell
-   python app.py
+   ```bash
+   # Linux
+   MODEL_PATH=/path/to/Qwen3.5-9B-Q4_K_M.gguf ./start_llm.sh
    ```
+2. 另开终端启动控制台：`python app.py`（Linux 用 `python3 app.py`）。
 
-   浏览器打开 <http://127.0.0.1:8090>。可选参数：`--port 8090`、`--config config.toml`。
+### 10 秒上手体验
 
-3. 配置项见 `config.toml`：`[llm]` 连接参数、`[agent]` 步数与允许目录、`[server]` 监听地址与数据库路径。
-   相对路径均相对项目根目录解析。
+打开 <http://127.0.0.1:8090> 后：
+- **分析内置样例**：点击左侧 **「快速演示」** 任意卡片并发送，体验自动展开 `Thought` 思维链与只读工具调用。
+- **体验实时 EDR 接入**：设置环境变量 `OPS_AGENT_INGEST_TOKEN` 后重启，点左侧 **「EDR 接入」** 复制推送命令，推入告警即可点 **「分析此文件」** 一键研判。
+- 常用参数：`--host 127.0.0.1`、`--port 8090`、`--config config.toml`。
 
 ## 工具列表
 
@@ -112,25 +141,66 @@ curl.exe -X POST "http://127.0.0.1:8090/api/ingest/alerts?source=tianqing" `
   -d '{"alerts":[{"host":"KM-IV-PC099","ip":"10.12.34.99","alert_type":"违规外联","severity":"高","status":"未闭环","detail":"检测到手机热点外联"}]}'
 ```
 
+## Linux 与 Docker 生产部署
+
+代码基于纯 Python 标准库（兼容 Python 3.11+），除 Windows PowerShell 指标采集外，已补齐 **Linux 原生 `/proc` 只读采集**（CPU 占用、内存、`loadavg` 与 Top 进程，不依赖 `ps` 命令）。
+
+### 方式一：Docker 挂载宿主机目录持久化
+
+基础一键运行见上方 Quick Start；如需直接挂载宿主机 `logs/` 目录并配合非 root 用户 `opsagent`（UID `10001`）持久化数据（镜像基于 `python:3.12-slim`，零外网依赖安装）：
+
+```powershell
+docker run -d --name ops-agent -p 8090:8090 `
+  -e OPS_AGENT_INGEST_TOKEN="<YOUR_INGEST_TOKEN>" `
+  -v "${PWD}/logs:/app/logs" `
+  ops-agent:local
+```
+
+> 提示：切勿将真实 API Key 或 Token 写进 `Dockerfile`，统一通过 `-e` 或 `--env-file` 在运行时注入。
+
+### 方式二：Linux `systemd` 常驻部署
+
+1. 将代码部署到 `/opt/ops-agent`，创建运行账号 `opsagent` 并保证 `/opt/ops-agent/logs` 可写。
+2. 复制环境变量模板并收紧权限：
+   ```bash
+   sudo mkdir -p /etc/ops-agent
+   sudo cp deploy/ops-agent.env.example /etc/ops-agent/ops-agent.env
+   sudo chmod 600 /etc/ops-agent/ops-agent.env
+   ```
+3. 安装并启动服务单元：
+   ```bash
+   sudo cp deploy/ops-agent.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ops-agent
+   ```
+4. 如需在同一台 Linux 主机本地拉起 `llama-server`，可直接使用 `MODEL_PATH=/path/to/model.gguf ./start_llm.sh`。
+
+> 启动参数也支持 `--host` 与环境变量 `OPS_AGENT_HOST` / `OPS_AGENT_PORT` 覆盖，默认仍仅监听 `127.0.0.1:8090`。
+
 ## 测试
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-测试全部使用 `unittest` + `unittest.mock` + `tempfile`，**不依赖真实 LLM 或网络**（共 51 项单测）：
+测试全部使用 `unittest` + `unittest.mock` + `tempfile`，**不依赖真实 LLM 或网络**（共 55 项单测）：
 覆盖告警解析、报告生成、路径穿越拦截、工具超时、ReAct 多步事件序列、SQLite 持久化、
-`<think>` / `<tool_call>` 兜底解析、`max_steps` 上限、Web 路由与 SSE 帧内容，
-以及多模型 / 公司网关热切换（脱敏与鉴权）与 EDR Webhook 端到端集成测试。
+`<think>` / `<tool_call>` 兜底解析、`max_steps` 上限、Web 路由与 SSE 帧内容、
+多模型 / 公司网关热切换（脱敏与鉴权）、EDR Webhook 端到端集成测试，以及 Linux `/proc` 采集兼容测试。
 
 语法自检：
 
 ```powershell
-python -m py_compile app.py agent/__init__.py agent/llm_client.py agent/ingest.py web/__init__.py web/server.py
+python -m py_compile app.py agent/__init__.py agent/llm_client.py agent/ingest.py agent/tools/local_ops.py web/__init__.py web/server.py
 ```
 
 ## 更新记录
 
+- **2026-12-26（Linux 与 Docker 适配）**：
+  - 在 `agent/tools/local_ops.py` 补齐零依赖 Linux `/proc` 指标采集（CPU 采样、内存回退计算、含括号/空格进程名安全解析）。
+  - `app.py` 支持 `--host` 与 `OPS_AGENT_HOST` / `OPS_AGENT_PORT` 环境变量覆盖。
+  - 新增 `Dockerfile`（`python:3.12-slim` 非 root）、`.dockerignore`、`deploy/ops-agent.service`、`deploy/ops-agent.env.example` 与 `start_llm.sh`。
+  - 新增 `tests/test_linux_ops.py`（总单测提升至 55 项），并在真实 Linux Docker 容器内通过全量单测与端到端冒烟验证。
 - **2026-12-26**：
   - 新增**模型 / 公司网关热切换**（`GET/POST /api/llm/config` + 环境变量 `OPS_AGENT_LLM_*` + 控制台配置弹窗），支持在本地 `llama.cpp` 与公司 OpenAI 兼容网关之间免重启切换；API Key 仅存运行内存并脱敏展示，不落盘不进 Git。
   - 新增 **EDR / SIEM 告警 Webhook 接入**（`POST /api/ingest/alerts`、`GET /api/ingest/files`、`agent/ingest.py`），支持 `Bearer` / `X-API-Key` 鉴权、来源名消毒与 `logs/ingested/` 安全落盘，并在控制台提供已接入文件列表与一键发起分析。
