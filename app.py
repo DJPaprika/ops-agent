@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from agent import AgentEngine, LLMClient, LLMConfig, SessionStore
+from agent import AgentEngine, AlertIngestor, IngestConfig, LLMClient, LLMConfig, SessionStore
 from agent.tools import build_default_registry
 from web import create_server
 
@@ -45,19 +45,52 @@ def ensure_local_no_proxy() -> None:
         os.environ[key] = ",".join(merged)
 
 
+def _is_under_any_root(target: Path, roots: list[Path]) -> bool:
+    target_resolved = target.resolve()
+    for root in roots:
+        root_resolved = root.resolve()
+        if target_resolved == root_resolved or target_resolved.is_relative_to(root_resolved):
+            return True
+    return False
+
+
 def build_application(config: dict[str, Any], port_override: int | None = None) -> tuple[Any, str, int]:
-    """按配置装配 LLM、存储、工具与引擎，返回 (server, host, port)。"""
+    """按配置装配 LLM、存储、工具、告警接入与引擎，返回 (server, host, port)。"""
     ensure_local_no_proxy()
     llm_section = config.get("llm") or {}
     agent_section = config.get("agent") or {}
+    ingest_section = config.get("ingest") or {}
     server_section = config.get("server") or {}
 
+    provider = (
+        os.environ.get("OPS_AGENT_LLM_PROVIDER")
+        or str(llm_section.get("provider", "local"))
+    ).strip().lower()
+    if provider not in ("local", "gateway"):
+        raise ValueError(f"不支持的 LLM provider：{provider}（仅支持 local / gateway）")
+
     llm_config = LLMConfig(
-        base_url=str(llm_section.get("base_url", "http://127.0.0.1:8080/v1")),
-        api_key=str(llm_section.get("api_key", "local")),
-        model=str(llm_section.get("model", "Qwen3.5-9B")),
-        temperature=float(llm_section.get("temperature", 0.2)),
-        timeout_seconds=float(llm_section.get("timeout_seconds", 120.0)),
+        provider=provider,
+        base_url=(
+            os.environ.get("OPS_AGENT_LLM_BASE_URL")
+            or str(llm_section.get("base_url", "http://127.0.0.1:8080/v1"))
+        ).strip(),
+        api_key=(
+            os.environ.get("OPS_AGENT_LLM_API_KEY")
+            or str(llm_section.get("api_key", "local"))
+        ).strip(),
+        model=(
+            os.environ.get("OPS_AGENT_LLM_MODEL")
+            or str(llm_section.get("model", "Qwen3.5-9B"))
+        ).strip(),
+        temperature=float(
+            os.environ.get("OPS_AGENT_LLM_TEMPERATURE")
+            or llm_section.get("temperature", 0.2)
+        ),
+        timeout_seconds=float(
+            os.environ.get("OPS_AGENT_LLM_TIMEOUT")
+            or llm_section.get("timeout_seconds", 120.0)
+        ),
     )
     llm = LLMClient(llm_config)
 
@@ -66,8 +99,25 @@ def build_application(config: dict[str, Any], port_override: int | None = None) 
     store = SessionStore(db_path)
 
     allowed_roots = [resolve_path(item) for item in agent_section.get("allowed_roots", ["sample_data", "logs"])]
+    target_dir = resolve_path(ingest_section.get("target_dir", "logs/ingested"))
+    if not _is_under_any_root(target_dir, allowed_roots):
+        allowed_roots.append(target_dir)
     for root in allowed_roots:
         root.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    ingest_token = os.environ.get("OPS_AGENT_INGEST_TOKEN")
+    if ingest_token is None:
+        ingest_token = str(ingest_section.get("token", ""))
+    ingest_config = IngestConfig(
+        enabled=bool(ingest_section.get("enabled", True)),
+        token=ingest_token.strip(),
+        target_dir=target_dir,
+        max_body_bytes=int(ingest_section.get("max_body_bytes", 2 * 1024 * 1024)),
+        max_batch_size=int(ingest_section.get("max_batch_size", 500)),
+    )
+    ingestor = AlertIngestor(ingest_config)
+
     registry = build_default_registry(allowed_roots)
 
     engine = AgentEngine(
@@ -80,7 +130,16 @@ def build_application(config: dict[str, Any], port_override: int | None = None) 
 
     host = str(server_section.get("host", "127.0.0.1"))
     port = int(port_override if port_override is not None else server_section.get("port", 8090))
-    server = create_server(host, port, engine=engine, store=store, registry=registry, llm=llm)
+    server = create_server(
+        host,
+        port,
+        engine=engine,
+        store=store,
+        registry=registry,
+        llm=llm,
+        ingestor=ingestor,
+        project_root=PROJECT_ROOT,
+    )
     return server, host, port
 
 

@@ -7,6 +7,8 @@
     streaming: false,
     tools: [],
     abortController: null,
+    llmProvider: "local",
+    llmConfig: null,
   };
 
   const el = {
@@ -20,6 +22,33 @@
     chatSubtitle: document.getElementById("chat-subtitle"),
     llmBadge: document.getElementById("llm-badge"),
     llmText: document.getElementById("llm-text"),
+    llmProviderTag: document.getElementById("llm-provider-tag"),
+    llmConfigButton: document.getElementById("llm-config-button"),
+    llmModal: document.getElementById("llm-modal"),
+    llmClose: document.getElementById("llm-close"),
+    llmCancel: document.getElementById("llm-cancel"),
+    llmForm: document.getElementById("llm-form"),
+    llmModeLocal: document.getElementById("llm-mode-local"),
+    llmModeGateway: document.getElementById("llm-mode-gateway"),
+    llmBaseUrl: document.getElementById("llm-base-url"),
+    llmApiKey: document.getElementById("llm-api-key"),
+    llmKeyHint: document.getElementById("llm-key-hint"),
+    llmModel: document.getElementById("llm-model"),
+    llmTemperature: document.getElementById("llm-temperature"),
+    llmTimeout: document.getElementById("llm-timeout"),
+    llmResetLocal: document.getElementById("llm-reset-local"),
+    llmSave: document.getElementById("llm-save"),
+    ingestButton: document.getElementById("ingest-button"),
+    ingestCount: document.getElementById("ingest-count"),
+    ingestModal: document.getElementById("ingest-modal"),
+    ingestClose: document.getElementById("ingest-close"),
+    ingestTokenBadge: document.getElementById("ingest-token-badge"),
+    ingestTokenText: document.getElementById("ingest-token-text"),
+    ingestTokenTip: document.getElementById("ingest-token-tip"),
+    ingestFilesList: document.getElementById("ingest-files-list"),
+    ingestRefresh: document.getElementById("ingest-refresh"),
+    ingestCopyCurl: document.getElementById("ingest-copy-curl"),
+    ingestCurlSample: document.getElementById("ingest-curl-sample"),
     toolsButton: document.getElementById("tools-button"),
     toolsCount: document.getElementById("tools-count"),
     toolsModal: document.getElementById("tools-modal"),
@@ -712,25 +741,253 @@
 
   /* ---------- 侧栏数据 ---------- */
 
+  function applyLlmHealth(llm) {
+    const info = llm || {};
+    if (info.provider) {
+      updateProviderTag(info.provider);
+    }
+    if (info.ok) {
+      const models = Array.isArray(info.models) ? info.models : [];
+      const name = models.length ? String(models[0]) : (info.model || "已连接");
+      el.llmBadge.className = "badge badge-ok";
+      el.llmText.textContent = name.length > 22 ? name.slice(0, 22) + "…" : name;
+      el.llmBadge.title = info.note || ("模型列表：" + models.join(", "));
+    } else {
+      el.llmBadge.className = "badge badge-error";
+      el.llmText.textContent = "未连接";
+      el.llmBadge.title = info.error || "无法连接模型服务";
+    }
+  }
+
+  function updateProviderTag(provider) {
+    const isGateway = provider === "gateway";
+    if (el.llmProviderTag) {
+      el.llmProviderTag.textContent = isGateway ? "网关" : "本地";
+      el.llmProviderTag.classList.toggle("gateway", isGateway);
+    }
+  }
+
+  function setLlmMode(provider) {
+    state.llmProvider = provider === "gateway" ? "gateway" : "local";
+    const isGateway = state.llmProvider === "gateway";
+    el.llmModeLocal.classList.toggle("active", !isGateway);
+    el.llmModeGateway.classList.toggle("active", isGateway);
+    el.llmBaseUrl.placeholder = isGateway
+      ? "https://gateway.company.com/v1"
+      : "http://127.0.0.1:8080/v1";
+    updateKeyHint(state.llmConfig);
+  }
+
+  function updateKeyHint(config) {
+    if (state.llmProvider === "local") {
+      el.llmKeyHint.textContent = "本地模式可留空（默认使用 local 占位符）";
+      return;
+    }
+    if (config && config.has_api_key) {
+      el.llmKeyHint.textContent =
+        "已配置：" + (config.api_key_masked || "***") + "（留空则保留现有 Key）";
+    } else {
+      el.llmKeyHint.textContent = "请输入公司网关或模型服务商提供的 API Key";
+    }
+  }
+
   async function loadHealth() {
     try {
       const data = await requestJSON("/api/health");
-      const llm = (data && data.llm) || {};
-      if (llm.ok) {
-        const models = Array.isArray(llm.models) ? llm.models : [];
-        const name = models.length ? String(models[0]) : "已连接";
-        el.llmBadge.className = "badge badge-ok";
-        el.llmText.textContent = name.length > 22 ? name.slice(0, 22) + "…" : name;
-        el.llmBadge.title = "模型列表：" + models.join(", ");
-      } else {
-        el.llmBadge.className = "badge badge-error";
-        el.llmText.textContent = "未连接";
-        el.llmBadge.title = llm.error || "无法连接本地 LLM 服务";
-      }
+      applyLlmHealth((data && data.llm) || {});
     } catch (err) {
       el.llmBadge.className = "badge badge-error";
       el.llmText.textContent = "检测失败";
       el.llmBadge.title = err.message;
+    }
+  }
+
+  async function loadLlmConfig() {
+    try {
+      const data = await requestJSON("/api/llm/config");
+      const cfg = (data && data.config) || null;
+      if (!cfg) return null;
+      state.llmConfig = cfg;
+      updateProviderTag(cfg.provider || "local");
+      return cfg;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function openLlmModal() {
+    const cfg = await loadLlmConfig();
+    if (cfg) {
+      setLlmMode(cfg.provider || "local");
+      el.llmBaseUrl.value = cfg.base_url || "http://127.0.0.1:8080/v1";
+      el.llmModel.value = cfg.model || "Qwen3.5-9B";
+      el.llmTemperature.value = String(cfg.temperature != null ? cfg.temperature : 0.2);
+      el.llmTimeout.value = String(cfg.timeout_seconds != null ? cfg.timeout_seconds : 120);
+      el.llmApiKey.value = "";
+      updateKeyHint(cfg);
+    } else {
+      setLlmMode("local");
+    }
+    el.llmModal.hidden = false;
+  }
+
+  function closeLlmModal() {
+    el.llmModal.hidden = true;
+    el.llmApiKey.value = "";
+  }
+
+  async function saveLlmConfig(event) {
+    event.preventDefault();
+    const payload = {
+      provider: state.llmProvider,
+      base_url: el.llmBaseUrl.value.trim(),
+      model: el.llmModel.value.trim(),
+      temperature: Number(el.llmTemperature.value),
+      timeout_seconds: Number(el.llmTimeout.value),
+    };
+    const rawKey = el.llmApiKey.value.trim();
+    if (rawKey) {
+      payload.api_key = rawKey;
+    }
+
+    el.llmSave.disabled = true;
+    el.llmSave.textContent = "检测中…";
+    try {
+      const data = await requestJSON("/api/llm/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.llmConfig = data.config || null;
+      updateProviderTag((data.config && data.config.provider) || state.llmProvider);
+      applyLlmHealth(data.health || {});
+      el.llmApiKey.value = "";
+      updateKeyHint(state.llmConfig);
+      if (data.health && data.health.ok) {
+        showToast(data.health.note || "模型配置已生效并连接成功", false);
+        closeLlmModal();
+      } else {
+        const msg = (data.health && data.health.error) || "配置已保存，但健康检查未通过";
+        showToast(msg, true);
+      }
+    } catch (err) {
+      showToast("保存失败：" + err.message, true);
+    } finally {
+      el.llmSave.disabled = false;
+      el.llmSave.textContent = "保存并检测";
+    }
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return (bytes || 0) + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / 1024 / 1024).toFixed(2) + " MB";
+  }
+
+  async function loadIngestFiles(renderModal) {
+    try {
+      const data = await requestJSON("/api/ingest/files");
+      const files = (data && Array.isArray(data.files)) ? data.files : [];
+      el.ingestCount.textContent = String(files.length);
+
+      if (data && data.token_configured) {
+        el.ingestTokenBadge.className = "badge badge-ok";
+        el.ingestTokenText.textContent = "Token 已配置";
+        el.ingestTokenTip.innerHTML =
+          "鉴权已启用，支持 <code>Authorization: Bearer &lt;TOKEN&gt;</code> 或 <code>X-API-Key: &lt;TOKEN&gt;</code>。";
+      } else {
+        el.ingestTokenBadge.className = "badge badge-warn";
+        el.ingestTokenText.textContent = "未配置 Token";
+        el.ingestTokenTip.innerHTML =
+          "当前未配置接入密钥：请设置环境变量 <code>OPS_AGENT_INGEST_TOKEN</code> 后重启服务以开启写入。";
+      }
+
+      if (renderModal !== false) {
+        renderIngestFiles(files);
+      }
+    } catch (err) {
+      el.ingestCount.textContent = "–";
+      if (renderModal) {
+        showToast("接入文件加载失败：" + err.message, true);
+      }
+    }
+  }
+
+  function renderIngestFiles(files) {
+    el.ingestFilesList.innerHTML = "";
+    if (!files.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-hint";
+      empty.textContent = "暂无已接入文件，可使用下方 curl 示例推送一条测试告警。";
+      el.ingestFilesList.appendChild(empty);
+      return;
+    }
+    files.forEach(function (item) {
+      const row = document.createElement("div");
+      row.className = "ingest-file-row";
+
+      const info = document.createElement("div");
+      info.className = "ingest-file-info";
+      const name = document.createElement("div");
+      name.className = "ingest-file-name";
+      name.textContent = item.file_path || item.name || "";
+      const meta = document.createElement("div");
+      meta.className = "ingest-file-meta";
+      meta.textContent =
+        (item.line_count != null ? item.line_count : 0) +
+        " 条 · " +
+        formatBytes(item.size_bytes) +
+        " · " +
+        formatTime(item.updated_at);
+      info.appendChild(name);
+      info.appendChild(meta);
+
+      const analyzeBtn = document.createElement("button");
+      analyzeBtn.type = "button";
+      analyzeBtn.className = "secondary-button ingest-analyze-btn";
+      analyzeBtn.textContent = "分析此文件";
+      analyzeBtn.addEventListener("click", function () {
+        const targetPath = item.file_path || item.name || "";
+        el.input.value =
+          "请分析 " +
+          targetPath +
+          " 中的 EDR 告警，重点排查违规外联和未闭环项，并生成值班日报。";
+        closeIngestModal();
+        autoResize();
+        el.input.focus();
+      });
+
+      row.appendChild(info);
+      row.appendChild(analyzeBtn);
+      el.ingestFilesList.appendChild(row);
+    });
+  }
+
+  async function openIngestModal() {
+    el.ingestModal.hidden = false;
+    await loadIngestFiles(true);
+  }
+
+  function closeIngestModal() {
+    el.ingestModal.hidden = true;
+  }
+
+  async function copyCurlSample() {
+    const text = el.ingestCurlSample.textContent || "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      showToast("已复制 curl 推送命令（请替换 <YOUR_INGEST_TOKEN>）", false);
+    } catch (err) {
+      showToast("复制失败，请手动选中复制", true);
     }
   }
 
@@ -817,8 +1074,45 @@
   el.toolsModal.addEventListener("click", function (event) {
     if (event.target === el.toolsModal) closeToolsModal();
   });
+
+  el.llmConfigButton.addEventListener("click", openLlmModal);
+  el.llmClose.addEventListener("click", closeLlmModal);
+  el.llmCancel.addEventListener("click", closeLlmModal);
+  el.llmModal.addEventListener("click", function (event) {
+    if (event.target === el.llmModal) closeLlmModal();
+  });
+  el.llmModeLocal.addEventListener("click", function () {
+    setLlmMode("local");
+  });
+  el.llmModeGateway.addEventListener("click", function () {
+    setLlmMode("gateway");
+  });
+  el.llmResetLocal.addEventListener("click", function () {
+    setLlmMode("local");
+    el.llmBaseUrl.value = "http://127.0.0.1:8080/v1";
+    el.llmApiKey.value = "";
+    el.llmModel.value = "Qwen3.5-9B";
+    el.llmTemperature.value = "0.2";
+    el.llmTimeout.value = "120";
+  });
+  el.llmForm.addEventListener("submit", saveLlmConfig);
+
+  el.ingestButton.addEventListener("click", openIngestModal);
+  el.ingestClose.addEventListener("click", closeIngestModal);
+  el.ingestModal.addEventListener("click", function (event) {
+    if (event.target === el.ingestModal) closeIngestModal();
+  });
+  el.ingestRefresh.addEventListener("click", function () {
+    loadIngestFiles(true);
+  });
+  el.ingestCopyCurl.addEventListener("click", copyCurlSample);
+
   document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape") closeToolsModal();
+    if (event.key === "Escape") {
+      closeToolsModal();
+      closeLlmModal();
+      closeIngestModal();
+    }
   });
 
   el.menuButton.addEventListener("click", function () {
@@ -827,8 +1121,10 @@
 
   /* ---------- 启动 ---------- */
 
+  loadLlmConfig();
   loadHealth();
   loadTools();
+  loadIngestFiles(false);
   loadSessions();
   setInterval(loadHealth, 30000);
   autoResize();

@@ -13,13 +13,18 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 if TYPE_CHECKING:  # 仅用于类型标注，避免运行期与 agent 包耦合
     from agent.engine import AgentEngine
+    from agent.ingest import AlertIngestor
     from agent.llm_client import LLMClient
     from agent.storage import SessionStore
     from agent.tools import ToolRegistry
+
+
+class PayloadTooLargeError(ValueError):
+    """请求体体积超过上限时抛出，映射为 HTTP 413。"""
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -44,6 +49,8 @@ class OpsAgentHTTPServer(ThreadingHTTPServer):
         registry: "ToolRegistry",
         llm: "LLMClient",
         static_dir: Path = STATIC_DIR,
+        ingestor: "AlertIngestor | None" = None,
+        project_root: Path | None = None,
     ) -> None:
         super().__init__(server_address, OpsAgentRequestHandler)
         self.engine = engine
@@ -51,6 +58,8 @@ class OpsAgentHTTPServer(ThreadingHTTPServer):
         self.registry = registry
         self.llm = llm
         self.static_dir = Path(static_dir).resolve()
+        self.ingestor = ingestor
+        self.project_root = Path(project_root).resolve() if project_root is not None else None
 
 
 class OpsAgentRequestHandler(BaseHTTPRequestHandler):
@@ -80,19 +89,33 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
 
-    def _read_json_body(self) -> dict[str, Any]:
-        """读取并解析请求体，空体视为空对象；格式错误抛 ValueError。"""
+    def _read_json_body(
+        self,
+        max_bytes: int | None = None,
+        allow_list: bool = False,
+    ) -> Any:
+        """读取并解析请求体，空体视为空对象；格式错误抛 ValueError，超限抛 PayloadTooLargeError。"""
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError as exc:
             raise ValueError("Content-Length 非法") from exc
-        if length <= 0:
+        if length < 0:
+            raise ValueError("Content-Length 非法")
+        if max_bytes is not None and length > max_bytes:
+            raise PayloadTooLargeError(f"请求体过大（{length} > {max_bytes} 字节）")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise PayloadTooLargeError(f"请求体过大（{len(raw)} > {max_bytes} 字节）")
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"请求体不是合法 JSON: {exc}") from exc
+        if allow_list:
+            if not isinstance(data, (dict, list)):
+                raise ValueError("请求体必须是 JSON 对象或数组")
+            return data
         if not isinstance(data, dict):
             raise ValueError("请求体必须是 JSON 对象")
         return data
@@ -108,6 +131,10 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
                 self._serve_static(path[len("/static/"):])
             elif path == "/api/health":
                 self._handle_health()
+            elif path == "/api/llm/config":
+                self._handle_get_llm_config()
+            elif path == "/api/ingest/files":
+                self._handle_list_ingest_files()
             elif path == "/api/tools":
                 self._send_json({"tools": self.app.registry.list_specs()})
             elif path == "/api/sessions":
@@ -121,14 +148,21 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         try:
             if path == "/api/sessions":
                 self._handle_create_session()
             elif path == "/api/chat":
                 self._handle_chat()
+            elif path == "/api/llm/config":
+                self._handle_update_llm_config()
+            elif path == "/api/ingest/alerts":
+                self._handle_ingest_alerts(parsed.query)
             else:
                 self._send_error_json(HTTPStatus.NOT_FOUND, f"未知路径: {path}")
+        except PayloadTooLargeError as exc:
+            self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
         except Exception as exc:  # pragma: no cover - 兜底避免连接悬挂
@@ -193,6 +227,92 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             llm_health = {"ok": False, "error": str(exc)}
         self._send_json({"ok": True, "server": "ops-agent", "llm": llm_health})
+
+    def _safe_public_llm_config(self) -> dict[str, Any]:
+        getter = getattr(self.app.llm, "get_public_config", None)
+        if callable(getter):
+            return getter()
+        cfg = getattr(self.app.llm, "config", None)
+        return {
+            "provider": getattr(cfg, "provider", "local"),
+            "base_url": getattr(cfg, "base_url", ""),
+            "model": getattr(cfg, "model", ""),
+            "temperature": getattr(cfg, "temperature", 0.2),
+            "timeout_seconds": getattr(cfg, "timeout_seconds", 120.0),
+            "has_api_key": False,
+            "api_key_masked": "local",
+        }
+
+    def _handle_get_llm_config(self) -> None:
+        self._send_json({"ok": True, "config": self._safe_public_llm_config()})
+
+    def _handle_update_llm_config(self) -> None:
+        updater = getattr(self.app.llm, "update_config", None)
+        if not callable(updater):
+            self._send_error_json(HTTPStatus.NOT_IMPLEMENTED, "当前 LLM 客户端不支持动态切换配置")
+            return
+        payload = self._read_json_body()
+        updated = updater(
+            provider=payload.get("provider"),
+            base_url=payload.get("base_url"),
+            api_key=payload.get("api_key"),
+            model=payload.get("model"),
+            temperature=payload.get("temperature"),
+            timeout_seconds=payload.get("timeout_seconds"),
+        )
+        try:
+            health = self.app.llm.health_check()
+        except Exception as exc:
+            health = {"ok": False, "error": str(exc)}
+        self._send_json({"ok": True, "config": updated, "health": health})
+
+    def _handle_list_ingest_files(self) -> None:
+        ingestor = self.app.ingestor
+        if ingestor is None:
+            self._send_json(
+                {
+                    "ok": True,
+                    "enabled": False,
+                    "token_configured": False,
+                    "endpoint": "/api/ingest/alerts",
+                    "files": [],
+                }
+            )
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "enabled": bool(ingestor.config.enabled),
+                "token_configured": bool((ingestor.config.token or "").strip()),
+                "endpoint": "/api/ingest/alerts",
+                "files": ingestor.list_files(project_root=self.app.project_root),
+            }
+        )
+
+    def _handle_ingest_alerts(self, query_string: str) -> None:
+        ingestor = self.app.ingestor
+        if ingestor is None:
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "告警接入接口未启用")
+            return
+        status_code, msg = ingestor.verify_token(
+            self.headers.get("Authorization"),
+            self.headers.get("X-API-Key"),
+        )
+        if status_code != HTTPStatus.OK:
+            self._send_error_json(status_code, msg)
+            return
+        payload = self._read_json_body(
+            max_bytes=ingestor.config.max_body_bytes,
+            allow_list=True,
+        )
+        params = parse_qs(query_string or "")
+        source_override = params.get("source", [None])[0]
+        result = ingestor.ingest(
+            payload,
+            source_override=source_override,
+            project_root=self.app.project_root,
+        )
+        self._send_json(result, status=HTTPStatus.CREATED)
 
     def _handle_create_session(self) -> None:
         payload = self._read_json_body()
@@ -276,6 +396,8 @@ def create_server(
     store: "SessionStore",
     registry: "ToolRegistry",
     llm: "LLMClient",
+    ingestor: "AlertIngestor | None" = None,
+    project_root: Path | None = None,
 ) -> OpsAgentHTTPServer:
     """创建并返回尚未启动的 HTTP 服务实例（调用方负责 serve_forever）。"""
     return OpsAgentHTTPServer(
@@ -284,4 +406,6 @@ def create_server(
         store=store,
         registry=registry,
         llm=llm,
+        ingestor=ingestor,
+        project_root=project_root,
     )
