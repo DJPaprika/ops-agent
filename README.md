@@ -3,6 +3,13 @@
 基于 **ReAct 循环 + 只读工具注册表 + SSE 流式界面** 的本地运维 / 安全日志分析控制台。
 纯 Python 3.14 标准库实现，零第三方依赖，所有推理与数据都留在本机。
 
+## 演示预览
+
+![OpsAgent Demo](docs/demo/ops-agent-demo.gif)
+
+- 高清视频：[ops-agent-demo.mp4](docs/demo/ops-agent-demo.mp4)（`1280×800`，约 20 秒）
+- 静态截图：[ops-agent-preview.png](docs/demo/ops-agent-preview.png)
+
 ## 架构
 
 ```
