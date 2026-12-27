@@ -4,12 +4,15 @@
 
   const state = {
     sessionId: null,
+    loadingSessionId: null,
+    deletedSessions: new Set(),
     streaming: false,
     loading: false,
     version: 0,
     listVersion: 0,
     healthVersion: 0,
     configVersion: 0,
+    serverConfigVersion: null,
     tools: [],
     abortController: null,
     llmProvider: "local",
@@ -505,10 +508,13 @@
     if (!window.confirm("确认删除该会话及其消息记录？")) return;
     try {
       await requestJSON("/api/sessions/" + encodeURIComponent(sessionId), { method: "DELETE" });
-      if (state.sessionId === sessionId) {
+      state.deletedSessions.add(sessionId);
+      const activeTarget = state.loadingSessionId || state.sessionId;
+      if (activeTarget === sessionId) {
         startNewSession();
+      } else {
+        await loadSessions();
       }
-      await loadSessions();
       showToast("会话已删除");
     } catch (err) {
       showToast("删除失败：" + err.message, true);
@@ -520,6 +526,7 @@
     if (state.abortController) state.abortController.abort();
     state.abortController = null;
     state.loading = false;
+    state.loadingSessionId = null;
     setStreaming(false);
     return state.version;
   }
@@ -566,11 +573,12 @@
     if (before && (state.streaming || state.loading || sessionId !== state.sessionId)) return;
     const version = leaveView();
     state.loading = true;
+    state.loadingSessionId = sessionId;
     el.sendButton.disabled = true;
     try {
       const suffix = before ? "?before=" + encodeURIComponent(before) : "";
       const session = await requestJSON("/api/sessions/" + encodeURIComponent(sessionId) + suffix);
-      if (version !== state.version) return;
+      if (version !== state.version || state.deletedSessions.has(sessionId)) return;
       const height = el.stream.scrollHeight;
       const top = el.stream.scrollTop;
       const previous = before ? Array.from(el.stream.children).filter(node => !node.hasAttribute("data-older")) : [];
@@ -594,10 +602,13 @@
       else scrollToBottom(true);
       loadSessions();
     } catch (err) {
-      if (version === state.version) showToast("会话加载失败：" + err.message, true);
+      if (version === state.version && !state.deletedSessions.has(sessionId)) {
+        showToast("会话加载失败：" + err.message, true);
+      }
     } finally {
       if (version === state.version) {
         state.loading = false;
+        state.loadingSessionId = null;
         el.sendButton.disabled = false;
       }
     }
@@ -650,20 +661,52 @@
     let terminal = false;
 
     try {
+      if (state.serverConfigVersion == null) {
+        await loadLlmConfig();
+        if (version !== state.version) return;
+      }
+      const reqBody = { session_id: sessionId, message: message };
+      if (state.serverConfigVersion != null) {
+        reqBody.expected_config_version = state.serverConfigVersion;
+      }
       const response = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, message: message }),
+        body: JSON.stringify(reqBody),
         signal: state.abortController.signal,
       });
 
       if (!response.ok || !response.body) {
         const raw = await response.text();
+        let parsed = null;
         let detail = "";
         try {
-          detail = JSON.parse(raw).error || "";
+          parsed = JSON.parse(raw);
+          detail = (parsed && parsed.error) || "";
         } catch (err) {
           /* 不把代理或网关的原始错误页面展示给用户。 */
+        }
+        if (response.status === 409 && parsed && parsed.code === "llm_config_changed") {
+          const nextCfg = parsed.config || null;
+          if (nextCfg) {
+            state.llmConfig = nextCfg;
+            if (Number.isInteger(nextCfg.config_version) && nextCfg.config_version >= 1) {
+              state.serverConfigVersion = nextCfg.config_version;
+            }
+            updateProviderTag(nextCfg.provider || "local");
+          }
+          loadHealth();
+          el.input.value = message;
+          autoResize();
+          const targetDesc = nextCfg
+            ? (nextCfg.provider === "gateway"
+              ? "外部网关 " + (nextCfg.base_url || "") + "（模型 " + (nextCfg.model || "") + "），继续发送将把对话内容发往该地址"
+              : "本地模型 " + (nextCfg.base_url || "") + "（模型 " + (nextCfg.model || "") + "）")
+            : "新模型配置";
+          const notice = "模型配置已变更为" + targetDesc + "。消息已保留在输入框，请确认后再重新发送。";
+          finishAssistantMessage(ctx, notice);
+          showToast(notice, true);
+          return;
         }
         throw new Error(detail || "HTTP " + response.status);
       }
@@ -769,6 +812,9 @@
 
   function applyLlmHealth(llm) {
     const info = llm || {};
+    if (Number.isInteger(info.config_version) && info.config_version >= 1) {
+      state.serverConfigVersion = info.config_version;
+    }
     if (info.provider) {
       updateProviderTag(info.provider);
     }
@@ -851,6 +897,9 @@
       const cfg = (data && data.config) || null;
       if (!cfg) return null;
       state.llmConfig = cfg;
+      if (Number.isInteger(cfg.config_version) && cfg.config_version >= 1) {
+        state.serverConfigVersion = cfg.config_version;
+      }
       updateProviderTag(cfg.provider || "local");
       return cfg;
     } catch (err) {
@@ -905,6 +954,9 @@
       state.configVersion += 1;
       state.healthVersion += 1;
       state.llmConfig = data.config || null;
+      if (state.llmConfig && Number.isInteger(state.llmConfig.config_version) && state.llmConfig.config_version >= 1) {
+        state.serverConfigVersion = state.llmConfig.config_version;
+      }
       updateProviderTag((data.config && data.config.provider) || state.llmProvider);
       if (data.ok) applyLlmHealth(data.health || {});
       el.llmApiKey.value = "";

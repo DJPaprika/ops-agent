@@ -157,6 +157,43 @@ class PathSafetyTest(unittest.TestCase):
         result = self.registry.execute("read_log_tail", {"file_path": str(self.outside)})
         self.assertFalse(result["ok"])
 
+    def test_read_log_tail_window_aligned_boundary_keeps_all_lines(self) -> None:
+        """窗口起始位置紧跟换行符时，不得误丢首条完整记录；落于行中则应丢弃残缺首行。"""
+        from agent.tools.local_ops import MAX_TAIL_BYTES
+
+        assert MAX_TAIL_BYTES % 256 == 0
+        line_len = MAX_TAIL_BYTES // 256
+        # 每行精确占 line_len 字节（含 \n），第 1 行在窗口之前，后 256 行恰好填满 MAX_TAIL_BYTES。
+        prefix = "P" * (line_len - 1) + "\n"
+        tail_lines = [f"{i:04d}-" + ("A" * (line_len - 6)) for i in range(256)]
+        aligned_file = self.root / "aligned.log"
+        aligned_file.write_bytes((prefix + "".join(s + "\n" for s in tail_lines)).encode("utf-8"))
+        res_aligned = self.registry.execute(
+            "read_log_tail", {"file_path": str(aligned_file), "lines": 300}
+        )
+        self.assertTrue(res_aligned["ok"], res_aligned.get("error"))
+        self.assertEqual(res_aligned["result"]["returned_lines"], 256)
+        self.assertEqual(res_aligned["result"]["content"][0], tail_lines[0])
+        self.assertEqual(res_aligned["result"]["content"][-1], tail_lines[-1])
+
+        # 前置字节使窗口起点刚好落在第 0 条记录中间，应丢弃残缺首行并保留 255 条完整记录。
+        unaligned_file = self.root / "unaligned.log"
+        # 在第一行前再加 10 字节，同时让末尾行保持整行偏移：直接构造 257 行但只多读出第 0 行后半段。
+        partial_head = "HEAD" + ("B" * (line_len - 5)) + "\n"
+        # 让最后 255 行 + 1 个半行恰好大于 MAX_TAIL_BYTES，使 start 落在第一条有效行中间。
+        unaligned_lines = [f"{i:04d}-" + ("A" * (line_len - 6)) for i in range(256)]
+        # 在尾部追加 10 字节内容（带换行），窗口起点就会落入第 0 行中间第 10 字节处。
+        unaligned_file.write_bytes(
+            (partial_head + "".join(s + "\n" for s in unaligned_lines) + "TAIL12345\n").encode("utf-8")
+        )
+        res_unaligned = self.registry.execute(
+            "read_log_tail", {"file_path": str(unaligned_file), "lines": 300}
+        )
+        self.assertTrue(res_unaligned["ok"], res_unaligned.get("error"))
+        self.assertEqual(res_unaligned["result"]["returned_lines"], 256)
+        self.assertEqual(res_unaligned["result"]["content"][0], unaligned_lines[1])
+        self.assertEqual(res_unaligned["result"]["content"][-1], "TAIL12345")
+
 
 class ToolRegistryBehaviorTest(unittest.TestCase):
     """注册表：未知工具、非法参数、超时与异常处理。"""

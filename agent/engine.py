@@ -138,37 +138,107 @@ class AgentEngine:
         slim: dict[str, Any] = {}
         compact["result"] = slim
         if isinstance(data, dict):
-            required = ("result_id", "total_alerts", "open_count", "outbound_count", "invalid_count",
-                        "valid_count", "skipped_count", "by_status", "by_severity", "top_hosts", "file")
+            required = (
+                "result_id", "complete", "status_complete", "outbound_complete",
+                "total_alerts", "open_count", "outbound_count",
+                "invalid_count", "valid_count", "skipped_count",
+                "missing_status_count", "missing_outbound_evidence_count",
+                "by_status", "by_severity", "top_hosts",
+                "file", "total_lines", "returned_lines",
+            )
             for key in dict.fromkeys((*required, *data)):
                 if key not in data:
                     continue
                 value = data[key]
                 slim[key] = value
-                if len(dump(compact)) > self.max_obs_chars:
-                    del slim[key]
-                    if isinstance(value, list):
-                        items: list[Any] = []
-                        for sample in value[:5]:
-                            slim[key] = items + [sample]
-                            if len(dump(compact)) > self.max_obs_chars:
+                if len(dump(compact)) <= self.max_obs_chars:
+                    continue
+                del slim[key]
+                if not isinstance(value, list) or not value:
+                    continue
+                if key == "content" and "returned_lines" in data:
+                    # 尾部日志优先保留最新记录，必要时对单条超长行做字符级裁剪。
+                    kept_rev: list[Any] = []
+                    for sample in reversed(value):
+                        if len(kept_rev) >= 20:
+                            break
+                        trial = list(reversed(kept_rev + [sample]))
+                        slim[key] = trial
+                        slim["preview_lines"] = len(trial)
+                        if len(dump(compact)) <= self.max_obs_chars:
+                            kept_rev.append(sample)
+                            continue
+                        del slim[key]
+                        del slim["preview_lines"]
+                        if not kept_rev and isinstance(sample, str):
+                            suffix = "...[truncated]"
+                            low, high = 0, len(sample)
+                            best = ""
+                            while low <= high:
+                                mid = (low + high) // 2
+                                candidate = sample[:mid] + suffix
+                                slim[key] = [candidate]
+                                slim["preview_lines"] = 1
+                                if len(dump(compact)) <= self.max_obs_chars:
+                                    best = candidate
+                                    low = mid + 1
+                                else:
+                                    high = mid - 1
                                 del slim[key]
-                                if items:
-                                    slim[key] = items
-                                break
+                                del slim["preview_lines"]
+                            if best:
+                                kept_rev.append(best)
+                        break
+                    if kept_rev:
+                        slim[key] = list(reversed(kept_rev))
+                        slim["preview_lines"] = len(kept_rev)
+                    else:
+                        slim["preview_lines"] = 0
+                        if len(dump(compact)) > self.max_obs_chars:
+                            del slim["preview_lines"]
+                else:
+                    items: list[Any] = []
+                    for sample in value[:5]:
+                        slim[key] = items + [sample]
+                        if len(dump(compact)) <= self.max_obs_chars:
                             items.append(sample)
-        return dump(compact)
+                            continue
+                        del slim[key]
+                        if not items and isinstance(sample, dict):
+                            short = {
+                                k: (v[:120] + "...[truncated]" if isinstance(v, str) and len(v) > 120 else v)
+                                for k, v in sample.items()
+                            }
+                            slim[key] = [short]
+                            if len(dump(compact)) <= self.max_obs_chars:
+                                items.append(short)
+                            else:
+                                del slim[key]
+                        if items:
+                            slim[key] = items
+                        break
+        final = dump(compact)
+        return final if len(final) <= self.max_obs_chars else '{"ok":true,"truncated":true}'
 
     def run_turn(self, session_id: str, user_message: str,
                  on_event: Callable[[dict[str, Any]], None] | None = None,
-                 *, reservation: threading.Event | None = None) -> dict[str, Any]:
+                 *, reservation: threading.Event | None = None,
+                 llm_config: LLMConfig | None = None) -> dict[str, Any]:
         """HTTP 层可提前占用会话以在 SSE 响应头之前报告冲突。"""
         if reservation is None:
             with self.store.reserve(session_id) as stop:
-                return self.run_turn(session_id, user_message, on_event, reservation=stop)
+                return self.run_turn(
+                    session_id, user_message, on_event,
+                    reservation=stop, llm_config=llm_config,
+                )
         stop = reservation
         deadline = time.monotonic() + self.turn_timeout
-        cfg = self.llm._snapshot_config() if isinstance(getattr(self.llm, "config", None), LLMConfig) else None
+        if llm_config is not None:
+            cfg = llm_config
+        elif isinstance(getattr(self.llm, "config", None), LLMConfig):
+            cfg = self.llm._snapshot_config()
+        else:
+            cfg = None
         messages = self._build_messages(self.store.recent_messages(session_id))
         messages.append({"role": "user", "content": user_message})
         turn_id = self.store.begin_turn(session_id, user_message, cfg.provider if cfg else "",
@@ -235,6 +305,7 @@ class AgentEngine:
                         call.id = f"call_{step}_{uuid4().hex[:12]}"
                     seen.add(call.id)
                 messages.append(self._assistant_tool_call_message(resp))
+                reports: list[str] = []
                 for call in resp.tool_calls:
                     check()
                     calls += 1
@@ -250,11 +321,15 @@ class AgentEngine:
                     self.store.add_tool_run(session_id, step, call.name, call.arguments, preview,
                                             duration, turn_id=turn_id)
                     emit("tool_result", id=call.id, name=call.name, result=preview, duration_ms=duration)
-                    if call.name == "generate_incident_report" and result.get("ok"):
-                        # 确定性报告直接使用分析器持有的证据，避免再经模型重写数字。
-                        return finish(result["result"]["markdown"])
+                    if (call.name == "generate_incident_report" and result.get("ok")
+                            and isinstance(result.get("result"), dict)
+                            and isinstance(result["result"].get("markdown"), str)):
+                        # 收集本批次全部确定性报告，避免提前 return 遗漏后续工具调用。
+                        reports.append(result["result"]["markdown"].strip())
                     messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name,
                                      "content": observation})
+                if reports:
+                    return finish("\n\n---\n\n".join(reports) + "\n")
             return finish(_MAX_STEPS_MESSAGE)
         except _Cancelled:
             self.store.end_turn(session_id, turn_id, "cancelled")

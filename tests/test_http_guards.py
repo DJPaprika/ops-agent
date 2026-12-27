@@ -448,6 +448,56 @@ class HttpGuardsIntegrationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 AccessPolicy(ADMIN_TOKEN, origin)
 
+    def test_chat_rejects_stale_config_version_with_409(self) -> None:
+        """配置版本变化后，携带旧版本的聊天请求必须返回 409 且不创建会话或调用模型。"""
+        from unittest import mock
+        from agent.llm_client import LLMClient, LLMConfig
+
+        real_llm = LLMClient(LLMConfig())
+        engine = AgentEngine(real_llm, self.registry, self.store)
+        server = create_server(
+            "127.0.0.1", 0, engine=engine, store=self.store, registry=self.registry,
+            llm=real_llm, ingestor=self.ingestor, project_root=self.root,
+            admin_token=ADMIN_TOKEN, max_connections=32, io_timeout=10,
+            ingest_per_minute=60,
+        )
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05},
+            name="test-config-version", daemon=True,
+        )
+        thread.start()
+        self._servers[server] = thread
+        self.addCleanup(self.stop_server, server)
+
+        status, cfg_res = self.request(server, "GET", "/api/llm/config", headers=ADMIN_AUTH)
+        self.assertEqual(status, 200)
+        old_ver = cfg_res["config"]["config_version"]
+        self.assertEqual(old_ver, 1)
+
+        real_llm.update_config(model="Qwen3.5-9B-alt")
+        with mock.patch.object(real_llm, "chat") as chat_mock:
+            status, body = self.post_json(
+                server,
+                "/api/chat",
+                {"message": "敏感运维日志", "expected_config_version": old_ver},
+                auth=ADMIN_AUTH,
+            )
+            chat_mock.assert_not_called()
+        self.assertEqual(status, 409)
+        self.assertEqual(body["code"], "llm_config_changed")
+        self.assertEqual(body["config"]["config_version"], 2)
+        self.assertEqual(body["config"]["model"], "Qwen3.5-9B-alt")
+        self.assertEqual(self.store.list_sessions(), [])
+
+        status, bad = self.post_json(
+            server,
+            "/api/chat",
+            {"message": "你好", "expected_config_version": 0},
+            auth=ADMIN_AUTH,
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(bad["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

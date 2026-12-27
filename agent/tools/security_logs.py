@@ -41,28 +41,43 @@ FIELD_ALIASES = {
 }
 
 
-_KNOWN_FIELDS = {alias for aliases in FIELD_ALIASES.values() for alias in aliases}
+_KNOWN_FIELDS = {alias.lower() for aliases in FIELD_ALIASES.values() for alias in aliases}
+_ALIAS_TO_FIELD = {
+    alias.lower(): field
+    for field, aliases in FIELD_ALIASES.items()
+    for alias in aliases
+}
+_OUTBOUND_EVIDENCE_FIELDS = ("alert_type", "detail", "source_path")
 _GROUP_FIELDS = ("alert_type", "severity", "status", "host")
 
 
-def _pick(record: dict[str, Any], field: str, default: str = "") -> str:
-    """从记录中按别名提取字段值，返回去空白后的字符串。"""
-    for alias in FIELD_ALIASES.get(field, (field,)):
-        value = record.get(alias.lower())
-        if value is not None and str(value).strip() != "":
-            return str(value).strip()
-    return default
+def _strict_object_pairs(pairs: list[tuple[Any, Any]]) -> dict[str, Any]:
+    """严格检查 JSON 对象内重复键（含已知别名键大小写归一冲突）。"""
+    obj: dict[str, Any] = {}
+    seen_raw: set[str] = set()
+    seen_alias: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw:
+            raise ValueError("JSON 对象存在重复键")
+        seen_raw.add(key)
+        norm = str(key).strip().lower()
+        if norm in _KNOWN_FIELDS:
+            if norm in seen_alias:
+                raise ValueError("JSON 对象存在冲突别名键")
+            seen_alias.add(norm)
+        obj[key] = value
+    return obj
 
 
-def _normalize_alert(record: dict[str, Any]) -> dict[str, Any]:
-    """把原始记录规整为统一字段结构。"""
-    alert_type = _pick(record, "alert_type") or "未知类型"
-    severity = _pick(record, "severity") or "未知"
-    status = _pick(record, "status") or "未知"
-    detail = _pick(record, "detail")
-    virus_name = _pick(record, "virus_name")
-    action_result = _pick(record, "action_result")
-    source_path = _pick(record, "source_path")
+def _build_alert(canonical: dict[str, str]) -> dict[str, str]:
+    """按规整后的标准字段生成统一告警结构。"""
+    alert_type = canonical.get("alert_type") or "未知类型"
+    severity = canonical.get("severity") or "未知"
+    status = canonical.get("status") or "未知"
+    detail = canonical.get("detail", "")
+    virus_name = canonical.get("virus_name", "")
+    action_result = canonical.get("action_result", "")
+    source_path = canonical.get("source_path", "")
 
     extra_bits = [
         part
@@ -77,9 +92,9 @@ def _normalize_alert(record: dict[str, Any]) -> dict[str, Any]:
         detail = "；".join([detail, *extra_bits]) if detail else "；".join(extra_bits)
 
     return {
-        "timestamp": _pick(record, "timestamp"),
-        "host": _pick(record, "host") or "未知主机",
-        "ip": _pick(record, "ip"),
+        "timestamp": canonical.get("timestamp", ""),
+        "host": canonical.get("host") or "未知主机",
+        "ip": canonical.get("ip", ""),
         "alert_type": alert_type,
         "severity": severity,
         "status": status,
@@ -87,23 +102,36 @@ def _normalize_alert(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validated_alert(row: dict) -> dict[str, str] | None:
-    """文件和接入批次共用校验规则，避免写入成功后整份日报无法解析。"""
-    data = {}
-    for key, value in row.items():
+def _validate_pairs(pairs: list[tuple[Any, Any]]) -> tuple[dict[str, str], bool, bool] | None:
+    """统一校验键值对冲突（同键重复、异名别名冲突）与分项证据完整性。"""
+    canonical: dict[str, str] = {}
+    raw_keys: set[str] = set()
+    for key, value in pairs:
         name = str(key).strip().lower()
-        if name not in _KNOWN_FIELDS or value is None:
+        if name not in _KNOWN_FIELDS:
+            continue
+        if name in raw_keys:
+            return None
+        raw_keys.add(name)
+        if value is None:
             continue
         if type(value) not in (str, int, float) or (isinstance(value, float) and not math.isfinite(value)):
             return None
         text = str(value).strip()
-        if "\ufffd" in text or name in data:
+        if "\ufffd" in text:
             return None
-        if text:
-            data[name] = text
-    if not data.keys() - set(FIELD_ALIASES["timestamp"]):
+        if not text:
+            continue
+        field = _ALIAS_TO_FIELD[name]
+        existing = canonical.get(field)
+        if existing is not None and existing != text:
+            return None
+        canonical[field] = text
+    if not (canonical.keys() - {"timestamp"}):
         return None
-    alert = _normalize_alert(data)
+    has_status = bool(canonical.get("status"))
+    has_outbound_evidence = any(bool(canonical.get(f)) for f in _OUTBOUND_EVIDENCE_FIELDS)
+    alert = _build_alert(canonical)
     if any(len(alert[key]) > 256 for key in _GROUP_FIELDS):
         return None
     try:
@@ -111,7 +139,13 @@ def validated_alert(row: dict) -> dict[str, str] | None:
             value.encode("utf-8")
     except UnicodeEncodeError:
         return None
-    return alert
+    return alert, has_status, has_outbound_evidence
+
+
+def validated_alert(row: dict) -> dict[str, str] | None:
+    """文件和接入批次共用校验规则，避免写入成功后整份日报无法解析。"""
+    checked = _validate_pairs(list(row.items()))
+    return checked[0] if checked is not None else None
 
 
 def _lines(handle: TextIO) -> Iterator[str]:
@@ -129,18 +163,26 @@ def _lines(handle: TextIO) -> Iterator[str]:
         yield line
 
 
-def _rows(handle: TextIO, suffix: str) -> Iterator[dict | None]:
+def _rows(handle: TextIO, suffix: str) -> Iterator[dict[str, Any] | list[tuple[Any, Any]] | None]:
     lines = _lines(handle)
     if suffix == ".csv":
-        reader = csv.DictReader(lines, strict=True)
-        for row in reader:
-            yield row if None not in row and None not in row.values() else None
+        reader = csv.reader(lines, strict=True)
+        headers = next(reader, None)
+        if headers is None:
+            return
+        for values in reader:
+            if not values:
+                continue
+            if len(values) != len(headers):
+                yield None
+                continue
+            yield list(zip(headers, values))
         return
     for line in lines:
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
+            item = json.loads(line, object_pairs_hook=_strict_object_pairs)
         except (ValueError, RecursionError):
             item = None
         yield item if isinstance(item, dict) else None
@@ -160,18 +202,28 @@ def _is_open(alert: dict[str, Any]) -> bool:
     return status.lower() not in CLOSED_STATUSES
 
 
-def _summarize(rows: Iterator[dict | None]) -> dict[str, Any]:
+def _summarize(rows: Iterator[dict[str, Any] | list[tuple[Any, Any]] | None]) -> dict[str, Any]:
     counters: dict[str, Counter] = {key: Counter() for key in _GROUP_FIELDS}
     open_samples: list = []
     outbound_samples: list = []
-    valid = invalid = opened = outbound = 0
+    valid = invalid = opened = outbound = missing_status = missing_outbound = 0
     clipped = False
     for row in rows:
         check_cancelled()
-        alert = validated_alert(row) if row else None
-        if alert is None:
+        if isinstance(row, dict):
+            checked = _validate_pairs(list(row.items()))
+        elif isinstance(row, list):
+            checked = _validate_pairs(row)
+        else:
+            checked = None
+        if checked is None:
             invalid += 1
             continue
+        alert, has_status, has_outbound_evidence = checked
+        if not has_status:
+            missing_status += 1
+        if not has_outbound_evidence:
+            missing_outbound += 1
         for key, counter in counters.items():
             label = alert[key]
             if label not in counter and len(counter) >= MAX_GROUPS:
@@ -195,6 +247,10 @@ def _summarize(rows: Iterator[dict | None]) -> dict[str, Any]:
         "total_alerts": valid, "valid_count": valid, "invalid_count": invalid,
         "skipped_count": invalid, "open_count": opened, "outbound_count": outbound,
         "complete": invalid == 0,
+        "status_complete": invalid == 0 and missing_status == 0,
+        "outbound_complete": invalid == 0 and missing_outbound == 0,
+        "missing_status_count": missing_status,
+        "missing_outbound_evidence_count": missing_outbound,
         "truncated": clipped or max(opened, outbound) > SAMPLE_LIMIT,
         "by_type": dict(counters["alert_type"].most_common()),
         "by_severity": dict(counters["severity"].most_common()),
@@ -254,11 +310,22 @@ def _count(data: dict, key: str, samples: str) -> int | None:
                 or sum(dist.values()) != total):
             return None
     if key == "open_count":
+        if data.get("status_complete") is False:
+            return None
+        missing = data.get("missing_status_count")
+        if type(missing) is int and missing > 0:
+            return None
         actual = sum(v for k, v in data["by_status"].items() if str(k).lower() not in CLOSED_STATUSES)
         if actual != count:
             return None
-    elif count < sum(v for k, v in data["by_type"].items() if _is_outbound_violation({"alert_type": k})):
-        return None
+    else:
+        if data.get("outbound_complete") is False:
+            return None
+        missing = data.get("missing_outbound_evidence_count")
+        if type(missing) is int and missing > 0:
+            return None
+        if count < sum(v for k, v in data["by_type"].items() if _is_outbound_violation({"alert_type": k})):
+            return None
     return count
 
 
@@ -333,6 +400,13 @@ def generate_incident_report(
         lines.append(f"- 数据来源：{_render_scalar(data['file'])}")
     if data.get("invalid_count"):
         lines.append(f"- 有 {_render_scalar(data['invalid_count'])} 条无效记录，以上仅统计已解析记录。")
+    if type(data.get("missing_status_count")) is int and data["missing_status_count"] > 0:
+        lines.append(f"- 有 {data['missing_status_count']} 条记录缺少处置状态字段，闭环结论无法确认。")
+    if (type(data.get("missing_outbound_evidence_count")) is int
+            and data["missing_outbound_evidence_count"] > 0):
+        lines.append(
+            f"- 有 {data['missing_outbound_evidence_count']} 条记录缺少告警类型与详情字段，违规外联结论无法确认。"
+        )
     if data.get("truncated"):
         lines.append(f"- 明细为截取样本，每类最多展示 {SAMPLE_LIMIT} 条，数量来自全量统计。")
     if not data.get("complete"):

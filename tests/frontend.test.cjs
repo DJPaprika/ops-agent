@@ -34,11 +34,12 @@ function setup() {
     },
   };
   const env = vm.createContext({
-    document, AbortController, TextDecoder, Headers, setTimeout() {}, clearTimeout() {}, setInterval() {},
+    document, window: { confirm: () => true }, AbortController, TextDecoder, Headers,
+    setTimeout() {}, clearTimeout() {}, setInterval() {},
   });
   vm.runInContext(source.replace(/^  initialize\(\);$/m,
-    "  globalThis.api = { el, state, renderMarkdown, openSession, sendMessage, setLlmMode, " +
-    "applyLlmHealth, loadHealth, saveLlmConfig, apiFetch };"), env, { timeout: 1000 });
+    "  globalThis.api = { el, state, renderMarkdown, openSession, deleteSession, sendMessage, setLlmMode, " +
+    "applyLlmHealth, loadHealth, loadLlmConfig, saveLlmConfig, apiFetch };"), env, { timeout: 1000 });
   return env;
 }
 
@@ -167,4 +168,76 @@ test("登录受限时禁止跨站请求，凭据不落盘，错误令牌可以�
   assert.ok(el.loginError.textContent.includes("ASCII"));
   assert.equal(el.adminToken.value, "");
   assert.doesNotMatch(source, /localStorage|sessionStorage|document\.cookie/);
+});
+
+test("删除 A 后立即切换 B，删除响应先返回不得将视图顶回新会话", async () => {
+  const env = setup();
+  const { state, el, openSession, deleteSession } = env.api;
+  const waitB = gate();
+  env.fetch = async (url, options) => {
+    if (options && options.method === "DELETE" && url.endsWith("/A")) return response({ ok: true });
+    if (url.endsWith("/B")) { await waitB.wait; return session("B"); }
+    return response({ sessions: [] });
+  };
+  state.sessionId = "A";
+  const openB = openSession("B");
+  await deleteSession("A");
+  waitB.release();
+  await openB;
+  assert.equal(state.sessionId, "B");
+  assert.equal(el.chatTitle.textContent, "B");
+});
+
+test("加载 A 中途删除 A，迟到的历史响应不得复活已删除会话", async () => {
+  const env = setup();
+  const { state, el, openSession, deleteSession } = env.api;
+  const waitA = gate();
+  env.fetch = async (url, options) => {
+    if (options && options.method === "DELETE" && url.endsWith("/A")) return response({ ok: true });
+    if (url.endsWith("/A")) { await waitA.wait; return session("A"); }
+    return response({ sessions: [] });
+  };
+  const openA = openSession("A");
+  await deleteSession("A");
+  waitA.release();
+  await openA;
+  assert.equal(state.sessionId, null);
+  assert.equal(el.chatTitle.textContent, "新会话");
+});
+
+test("聊天返回 409 llm_config_changed 时更新配置版本、保留输入且不自动重发", async () => {
+  const env = setup();
+  const { state, el, sendMessage } = env.api;
+  let chatCount = 0;
+  env.fetch = async (url, options) => {
+    if (url === "/api/chat") {
+      chatCount += 1;
+      const body = JSON.parse(options.body);
+      assert.equal(body.expected_config_version, 1);
+      return {
+        ok: false,
+        status: 409,
+        text: async () => JSON.stringify({
+          ok: false,
+          code: "llm_config_changed",
+          error: "模型配置已变更",
+          config: {
+            provider: "gateway",
+            base_url: "https://gw.example.com/v1",
+            model: "corp-sec",
+            config_version: 2,
+          },
+        }),
+      };
+    }
+    if (url === "/api/health") return response({ llm: { ok: true, provider: "gateway", model: "corp-sec", config_version: 2 } });
+    return response({ sessions: [] });
+  };
+  state.serverConfigVersion = 1;
+  await sendMessage("分析内网告警");
+  assert.equal(chatCount, 1);
+  assert.equal(state.serverConfigVersion, 2);
+  assert.equal(el.input.value, "分析内网告警");
+  assert.equal(el.llmProviderTag.textContent, "网关");
+  assert.equal(state.streaming, false);
 });

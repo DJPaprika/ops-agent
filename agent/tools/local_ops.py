@@ -536,13 +536,21 @@ def make_read_log_tail(allowed_roots: list[Path]):
         with open_allowed_binary(resolved, allowed_roots) as handle:
             size = handle.seek(0, os.SEEK_END)
             start = max(0, size - MAX_TAIL_BYTES)
-            handle.seek(start)
-            data = handle.read(MAX_TAIL_BYTES)
+            if start > 0:
+                # 往前多读 1 字节，准确判断窗口是否刚好对齐行边界。
+                handle.seek(start - 1)
+                chunk = handle.read(MAX_TAIL_BYTES + 1)
+                prev_byte, data = chunk[:1], chunk[1:]
+            else:
+                handle.seek(0)
+                prev_byte, data = b"", handle.read(MAX_TAIL_BYTES)
             if b"\x00" in data:
                 raise PermissionError("拒绝读取二进制文件")
         check_cancelled()
+        if start > 0 and prev_byte == b"\r" and data.startswith(b"\n"):
+            data = data[1:]
         raw = data.decode("utf-8-sig", "replace").splitlines()
-        if start and len(raw) > 1:
+        if start > 0 and prev_byte not in (b"\n", b"\r") and len(raw) > 1:
             raw = raw[1:]
         tail = raw[-wanted:]
         truncated = bool(start or len(raw) > wanted or any(len(s) > MAX_TAIL_LINE for s in tail))

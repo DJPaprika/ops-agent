@@ -254,6 +254,103 @@ class MaxStepsTest(EngineTestCase):
         self.assertTrue(parsed_observation["truncated"])
         self.assertIn("[truncated]", parsed_observation["note"])
 
+    def test_multiple_reports_in_single_step_all_executed(self) -> None:
+        """同一步骤请求两份报告时，必须全部执行并合并输出，不得提前返回遗漏第二份。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file_a = root / "a.jsonl"
+            file_b = root / "b.jsonl"
+            file_a.write_text(
+                json.dumps({"host": "HA", "alert_type": "病毒木马查杀", "severity": "高", "status": "已闭环"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            file_b.write_text(
+                json.dumps({"host": "HB", "alert_type": "违规外联", "severity": "高", "status": "未闭环"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            from agent.tools import build_default_registry
+            registry = build_default_registry([root])
+            captured_ids: list[str] = []
+
+            def side_effect(messages, tools=None, **kwargs):
+                if len(captured_ids) == 0:
+                    captured_ids.append("step1")
+                    return make_response(
+                        tool_calls=[
+                            ToolCall(id="p1", name="parse_security_alerts", arguments={"file_path": str(file_a)}),
+                            ToolCall(id="p2", name="parse_security_alerts", arguments={"file_path": str(file_b)}),
+                        ]
+                    )
+                tool_msgs = [m for m in messages if m["role"] == "tool"]
+                refs = [json.loads(m["content"])["result"]["result_id"] for m in tool_msgs]
+                return make_response(
+                    tool_calls=[
+                        ToolCall(id="r1", name="generate_incident_report", arguments={"title": "报告A", "result_id": refs[0]}),
+                        ToolCall(id="r2", name="generate_incident_report", arguments={"title": "报告B", "result_id": refs[1]}),
+                    ]
+                )
+
+            self.llm.chat.side_effect = side_effect
+            engine = AgentEngine(llm=self.llm, registry=registry, store=self.store, max_steps=4)
+            result = engine.run_turn(self.session["id"], "生成两份报告", on_event=self.collect)
+
+        self.assertIn("# 报告A", result["answer"])
+        self.assertIn("# 报告B", result["answer"])
+        stored = self.store.get_session(self.session["id"])
+        self.assertEqual(len(stored["tool_runs"]), 4)
+        self.assertEqual([r["tool_name"] for r in stored["tool_runs"]], [
+            "parse_security_alerts", "parse_security_alerts",
+            "generate_incident_report", "generate_incident_report",
+        ])
+
+    def test_observation_truncation_keeps_single_long_log_line(self) -> None:
+        """单条 4096 字符日志经默认 4000 预算裁剪后，仍须保留可见前缀与 preview_lines。"""
+        engine = self.build_engine()
+        long_line = "HEADER-" + ("A" * 4096) + "-TAIL"
+        raw = {
+            "ok": True,
+            "result": {
+                "file": "app.log",
+                "total_lines": 1,
+                "returned_lines": 1,
+                "content": [long_line],
+                "truncated": False,
+            },
+        }
+        obs = engine._truncate_observation(raw)
+        self.assertLessEqual(len(obs), engine.max_obs_chars)
+        parsed = json.loads(obs)
+        self.assertTrue(parsed["truncated"])
+        self.assertEqual(parsed["result"]["returned_lines"], 1)
+        self.assertEqual(parsed["result"]["preview_lines"], 1)
+        self.assertEqual(len(parsed["result"]["content"]), 1)
+        self.assertTrue(parsed["result"]["content"][0].startswith("HEADER-"))
+        self.assertTrue(parsed["result"]["content"][0].endswith("...[truncated]"))
+
+    def test_observation_truncation_keeps_latest_log_lines(self) -> None:
+        """多条较长日志经预算裁剪后，必须保留最新尾部记录而非最前面旧记录。"""
+        engine = self.build_engine()
+        lines = [f"LOG-{i:03d}-" + ("X" * 180) for i in range(50)]
+        raw = {
+            "ok": True,
+            "result": {
+                "file": "app.log",
+                "total_lines": 50,
+                "returned_lines": 50,
+                "content": lines,
+                "truncated": False,
+            },
+        }
+        obs = engine._truncate_observation(raw)
+        self.assertLessEqual(len(obs), engine.max_obs_chars)
+        parsed = json.loads(obs)
+        kept = parsed["result"]["content"]
+        self.assertGreater(len(kept), 0)
+        self.assertEqual(parsed["result"]["preview_lines"], len(kept))
+        self.assertEqual(parsed["result"]["returned_lines"], 50)
+        self.assertEqual(kept[-1], lines[-1])
+        self.assertNotIn(lines[0], kept)
+
 
 class FallbackParsingTest(unittest.TestCase):
     """`<think>` 与 `<tool_call>` 标签的兜底解析。"""

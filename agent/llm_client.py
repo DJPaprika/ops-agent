@@ -34,6 +34,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _contains_secret(obj: Any, secret: str) -> bool:
+    """迭代检查解码后的字符串值与字典键，避免 JSON 转义绕过密钥回显拦截。"""
+    if not secret:
+        return False
+    stack: list[Any] = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if secret in current:
+                return True
+        elif isinstance(current, dict):
+            for key, value in current.items():
+                if isinstance(key, str) and secret in key:
+                    return True
+                if isinstance(value, (str, dict, list, tuple)):
+                    stack.append(value)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (str, dict, list, tuple)):
+                    stack.append(item)
+    return False
+
+
 class _ResponseReader(io.RawIOBase):
     """短周期检查取消状态。底层套接字由 HTTPResponse 原有的文件对象持有。"""
 
@@ -56,6 +79,12 @@ class _ResponseReader(io.RawIOBase):
         raise TimeoutError
 
     def close(self):
+        # 代理 CONNECT 响应关闭后恢复剩余请求超时，避免后续 TLS 握手继承 0.25s。
+        try:
+            remaining = self.deadline - time.monotonic()
+            self.sock.settimeout(max(0.001, remaining))
+        except OSError:
+            pass
         self.owner.close()
         super().close()
 
@@ -77,6 +106,17 @@ def _open_url(request: urllib.request.Request, *, timeout: float):
         def https_open(self, req):
             class Connection(http.client.HTTPSConnection):
                 response_class = Response
+
+                def _tunnel(self):
+                    super()._tunnel()
+                    if self.sock is not None:
+                        if request.stop and request.stop.is_set():
+                            raise TimeoutError
+                        remaining = request.deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        self.sock.settimeout(remaining)
+
             return self.do_open(Connection, req, context=self._context)
 
     handlers = [_NoRedirect(), Http(), Https()]
@@ -246,6 +286,7 @@ class LLMClient:
         self._lock = threading.Lock()
         self._update_lock = threading.Lock()
         self.config = config
+        self._config_version = 1
 
     # ------------------------------------------------------------------
     # 配置快照、脱敏与热切换
@@ -265,13 +306,22 @@ class LLMClient:
         with self._lock:
             return self.config  # 冻结对象，整轮复用同一份配置
 
+    def get_config_version(self) -> int:
+        with self._lock:
+            return self._config_version
+
+    def snapshot_with_version(self) -> tuple[LLMConfig, int]:
+        with self._lock:
+            return self.config, self._config_version
+
     def get_public_config(self) -> dict[str, Any]:
-        cfg = self._snapshot_config()
+        cfg, version = self.snapshot_with_version()
         return {
             "provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
             "temperature": cfg.temperature, "timeout_seconds": cfg.timeout_seconds,
             "has_api_key": bool(cfg.api_key and cfg.api_key != "local"),
             "api_key_masked": self.mask_api_key(cfg.api_key),
+            "config_version": version,
         }
 
     def _candidate(self, *, provider=None, base_url=None, api_key=None, model=None,
@@ -302,6 +352,7 @@ class LLMClient:
             candidate = self._candidate(**changes)
             with self._lock:
                 self.config = candidate
+                self._config_version += 1
             return self.get_public_config()
 
     def configure_checked(self, **changes) -> dict[str, Any]:
@@ -311,6 +362,7 @@ class LLMClient:
             if health.get("ok"):
                 with self._lock:
                     self.config = candidate
+                    self._config_version += 1
             return {"ok": bool(health.get("ok")), "config": self.get_public_config(), "health": health}
 
     @staticmethod
@@ -370,6 +422,8 @@ class LLMClient:
             if active.provider == "gateway" and active.api_key in text:
                 raise ModelServiceError("模型响应包含敏感信息，已阻止返回")
             parsed = json.loads(text)
+            if active.provider == "gateway" and _contains_secret(parsed, active.api_key):
+                raise ModelServiceError("模型响应包含敏感信息，已阻止返回")
             normalized = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
             normalized.encode("utf-8")
             if active.provider == "gateway" and active.api_key in normalized:
@@ -382,9 +436,13 @@ class LLMClient:
 
     def health_check(self, *, cfg: LLMConfig | None = None) -> dict[str, Any]:
         """探测模型服务是否可用，并返回可用模型列表。"""
-        cfg = cfg or self._snapshot_config()
+        checking_current = cfg is None
+        current_version: int | None = None
+        if checking_current:
+            cfg, current_version = self.snapshot_with_version()
         cfg = replace(cfg, timeout_seconds=min(cfg.timeout_seconds, 4.0))
         base_url = cfg.base_url
+        version_extra = {"config_version": current_version} if checking_current else {}
         try:
             data = self._request_json(self._build_endpoint(base_url, "models"), cfg=cfg)
         except RuntimeError as exc:
@@ -398,6 +456,7 @@ class LLMClient:
                     "model": cfg.model,
                     "verified": False,
                     "note": "网关未开放模型列表，对话能力尚未验证",
+                    **version_extra,
                 }
             if status_code in (401, 403):
                 return {
@@ -406,6 +465,7 @@ class LLMClient:
                     "base_url": base_url,
                     "provider": cfg.provider,
                     "model": cfg.model,
+                    **version_extra,
                 }
             return {
                 "ok": False,
@@ -413,6 +473,7 @@ class LLMClient:
                 "base_url": base_url,
                 "provider": cfg.provider,
                 "model": cfg.model,
+                **version_extra,
             }
 
         models: list[str] = []
@@ -433,6 +494,7 @@ class LLMClient:
             "base_url": base_url,
             "provider": cfg.provider,
             "model": cfg.model,
+            **version_extra,
         }
 
     def chat(
@@ -533,9 +595,13 @@ class LLMClient:
                 args.encode("utf-8")
             except (ValueError, RecursionError):
                 raise ModelServiceError("工具参数包含无效的 JSON 数据") from None
-            if cfg.provider == "gateway" and any(cfg.api_key in v for v in (call.id, call.name, args)):
+            if cfg.provider == "gateway" and any(
+                _contains_secret(v, cfg.api_key) for v in (call.id, call.name, call.arguments)
+            ):
                 raise ModelServiceError("工具参数包含敏感信息，已阻止执行")
-        if cfg.provider == "gateway" and (cfg.api_key in content or cfg.api_key in reasoning):
+        if cfg.provider == "gateway" and (
+            _contains_secret(content, cfg.api_key) or _contains_secret(reasoning, cfg.api_key)
+        ):
             raise ModelServiceError("模型回复包含敏感信息，已阻止返回")
         return LLMResponse(
             content=content.strip(),

@@ -198,6 +198,110 @@ class SecuritySummaryRegressionTest(unittest.TestCase):
         self.assertNotIn("未发现违规外联", markdown)
         self.assertNotIn("无法判断", markdown)
 
+    def test_alias_conflict_marks_invalid_and_downgrades(self) -> None:
+        """status 与 state 别名取值冲突时必须计为无效并降级报告。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "alerts"
+            root.mkdir()
+            path = root / "alias_conflict.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "host": "H1",
+                        "alert_type": "病毒木马查杀",
+                        "status": "closed",
+                        "state": "open",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = build_default_registry([root]).execute(
+                "parse_security_alerts", {"file_path": str(path)}
+            )
+        self.assertTrue(result["ok"], result.get("error"))
+        data = result["result"]
+        self.assertEqual(data["valid_count"], 0)
+        self.assertEqual(data["invalid_count"], 1)
+        self.assertFalse(data["complete"])
+        self.assertFalse(data["status_complete"])
+        self.assertFalse(data["outbound_complete"])
+        report = generate_incident_report("别名冲突报告", data)["markdown"]
+        self.assertIn("无法判断", report)
+        self.assertNotIn("均已闭环", report)
+        self.assertNotIn("未发现违规外联", report)
+
+    def test_jsonl_duplicate_keys_are_rejected_as_invalid(self) -> None:
+        """JSONL 同行重复键必须判定为无效，防止后值静默覆盖前值。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "alerts"
+            root.mkdir()
+            path = root / "dup_key.jsonl"
+            path.write_text(
+                '{"host":"H1","alert_type":"病毒木马查杀","status":"open","status":"closed"}\n',
+                encoding="utf-8",
+            )
+            result = build_default_registry([root]).execute(
+                "parse_security_alerts", {"file_path": str(path)}
+            )
+        self.assertTrue(result["ok"], result.get("error"))
+        data = result["result"]
+        self.assertEqual(data["valid_count"], 0)
+        self.assertEqual(data["invalid_count"], 1)
+        report = generate_incident_report("重复键报告", data)["markdown"]
+        self.assertIn("无法判断", report)
+        self.assertNotIn("均已闭环", report)
+
+    def test_csv_duplicate_status_columns_conflict_rejected(self) -> None:
+        """CSV 存在重复 status 列且取值冲突时必须判定为无效。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "alerts"
+            root.mkdir()
+            path = root / "dup_col.csv"
+            path.write_text(
+                "host,alert_type,status,status\nH1,病毒木马查杀,open,closed\n",
+                encoding="utf-8",
+            )
+            result = build_default_registry([root]).execute(
+                "parse_security_alerts", {"file_path": str(path)}
+            )
+        self.assertTrue(result["ok"], result.get("error"))
+        data = result["result"]
+        self.assertEqual(data["valid_count"], 0)
+        self.assertEqual(data["invalid_count"], 1)
+        report = generate_incident_report("CSV 重复列报告", data)["markdown"]
+        self.assertIn("无法判断", report)
+        self.assertNotIn("均已闭环", report)
+
+    def test_missing_outbound_evidence_downgrades_outbound_only(self) -> None:
+        """仅有主机与闭环状态、缺少告警类型与详情时，违规外联必须无法判断。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "alerts"
+            root.mkdir()
+            path = root / "no_outbound_evidence.jsonl"
+            path.write_text(
+                json.dumps({"host": "H1", "status": "closed"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            result = build_default_registry([root]).execute(
+                "parse_security_alerts", {"file_path": str(path)}
+            )
+        self.assertTrue(result["ok"], result.get("error"))
+        data = result["result"]
+        self.assertEqual(data["valid_count"], 1)
+        self.assertEqual(data["invalid_count"], 0)
+        self.assertTrue(data["complete"])
+        self.assertTrue(data["status_complete"])
+        self.assertFalse(data["outbound_complete"])
+        self.assertEqual(data["missing_status_count"], 0)
+        self.assertEqual(data["missing_outbound_evidence_count"], 1)
+        report = generate_incident_report("缺外联证据报告", data)["markdown"]
+        self.assertIn("违规外联：数据不足，无法判断", report)
+        self.assertIn("缺少告警类型与详情字段", report)
+        self.assertNotIn("未发现违规外联", report)
+        self.assertIn("本时段告警均已闭环", report)
+
 
 if __name__ == "__main__":
     unittest.main()

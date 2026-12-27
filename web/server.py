@@ -185,7 +185,7 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
     """路由分发：静态页面、REST 接口与 SSE 聊天。"""
 
     protocol_version = "HTTP/1.1"
-    server_version = "OpsAgent/0.2.0"
+    server_version = "OpsAgent/0.2.1"
 
     # ---------- 基础工具 ----------
 
@@ -385,6 +385,10 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
             llm_health = self.app.llm.health_check()
         except Exception:
             llm_health = {"ok": False, "error": "模型探测失败"}
+        if isinstance(llm_health, dict) and "config_version" not in llm_health:
+            version_getter = getattr(self.app.llm, "get_config_version", None)
+            if callable(version_getter):
+                llm_health = {**llm_health, "config_version": version_getter()}
         storage_ok = self.app.store.healthy()
         available = storage_ok and bool(llm_health.get("ok")) and llm_health.get("verified") is not False
         self._send_json({"ok": available if ready else True, "server": "ops-agent",
@@ -403,6 +407,7 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
             "timeout_seconds": getattr(cfg, "timeout_seconds", 120.0),
             "has_api_key": False,
             "api_key_masked": "local",
+            "config_version": None,
         }
 
     def _handle_get_llm_config(self) -> None:
@@ -525,25 +530,53 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         payload = self._read_json_body(max_bytes=65536)
         message = payload.get("message")
         session_id = payload.get("session_id")
+        expected_version = payload.get("expected_config_version")
         if not isinstance(message, str) or not message.strip():
             raise RequestError(400, "message 不能为空")
         if len(message) > 12000:
             raise RequestError(413, "消息请控制在 12000 字符以内")
         if session_id is not None and not isinstance(session_id, str):
             raise RequestError(400, "session_id 必须是字符串")
+        if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
+            raise RequestError(400, "expected_config_version 必须为正整数")
+        snapshotter = getattr(self.app.llm, "snapshot_with_version", None)
+        snap = snapshotter() if callable(snapshotter) else None
+        if isinstance(snap, tuple) and len(snap) == 2:
+            active_cfg, current_version = snap
+        else:
+            active_cfg, current_version = None, None
+        if (expected_version is not None and current_version is not None
+                and expected_version != current_version):
+            self._send_json(
+                {
+                    "ok": False,
+                    "code": "llm_config_changed",
+                    "error": "模型配置已被其他操作更新，请确认当前目标模型后再重新发送",
+                    "config": self._safe_public_llm_config(),
+                },
+                status=HTTPStatus.CONFLICT,
+            )
+            return
         if not self.app.chat_slots.acquire(blocking=False):
             raise RequestError(429, "分析任务已满，请稍后重试")
         try:
             session_id = session_id or self.app.store.create_session()["id"]
             try:
                 with self.app.store.reserve(session_id) as stop:
-                    self._stream_turn(session_id, message, stop)
+                    self._stream_turn(session_id, message, stop, llm_config=active_cfg)
             except ValueError as exc:
                 raise RequestError(404, "会话不存在") from exc
         finally:
             self.app.chat_slots.release()
 
-    def _stream_turn(self, session_id: str, message: str, stop: threading.Event) -> None:
+    def _stream_turn(
+        self,
+        session_id: str,
+        message: str,
+        stop: threading.Event,
+        *,
+        llm_config: Any = None,
+    ) -> None:
         self._start_sse()
         if not self._write_event({"type": "session", "session_id": session_id}):
             return
@@ -582,7 +615,12 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         monitor = threading.Thread(target=watch, name="ops-stream-watch", daemon=True)
         monitor.start()
         try:
-            self.app.engine.run_turn(session_id, message, on_event=on_event, reservation=stop)
+            if llm_config is not None:
+                self.app.engine.run_turn(
+                    session_id, message, on_event=on_event, reservation=stop, llm_config=llm_config
+                )
+            else:
+                self.app.engine.run_turn(session_id, message, on_event=on_event, reservation=stop)
         except Exception as exc:
             print(f"[web] 分析失败 {type(exc).__name__}", file=sys.stderr)
             if not stop.is_set():

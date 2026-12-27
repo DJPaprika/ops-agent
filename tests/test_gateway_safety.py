@@ -398,6 +398,121 @@ class GatewaySafetyTest(unittest.TestCase):
         self.assertEqual(candidate.provider, "local")
         self.assertEqual(candidate.api_key, "local")
 
+    def test_config_version_increments_only_on_effective_change(self) -> None:
+        client = make_gateway_client()
+        self.assertEqual(client.get_config_version(), 1)
+        self.assertEqual(client.get_public_config()["config_version"], 1)
+
+        updated = client.update_config(model="corp-model-v2")
+        self.assertEqual(updated["config_version"], 2)
+
+        health_fail = {"ok": False, "error": "探测失败"}
+        with mock.patch.object(LLMClient, "health_check", return_value=health_fail):
+            res = client.configure_checked(model="corp-model-bad")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["config"]["config_version"], 2)
+
+        health_ok = {"ok": True, "models": ["corp-model-v3"], "verified": True}
+        with mock.patch.object(LLMClient, "health_check", return_value=health_ok):
+            res = client.configure_checked(model="corp-model-v3")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["config"]["config_version"], 3)
+
+    def test_special_char_key_blocked_in_models_dict_key_and_tool_args(self) -> None:
+        special_key = 'sk-"quoted"\\slash-012345'
+        client = make_gateway_client(api_key=special_key)
+
+        # 模型目录键名包含特殊字符密钥
+        models_body = {"data": [{special_key: "leaked", "id": "m1"}]}
+        with mock.patch("agent.llm_client._open_url", return_value=FakeHttpResponse(models_body)):
+            health = client.health_check()
+        self.assertFalse(health["ok"])
+        self.assertNotIn(special_key, json.dumps(health, ensure_ascii=False))
+
+        # 模型目录值包含特殊字符密钥（经 JSON 转义）
+        models_val_body = {"data": [{"id": f"bad-{special_key}"}]}
+        with mock.patch("agent.llm_client._open_url", return_value=FakeHttpResponse(models_val_body)):
+            health = client.health_check()
+        self.assertFalse(health["ok"])
+        self.assertNotIn(special_key, json.dumps(health, ensure_ascii=False))
+
+        # 工具参数双重 JSON 编码包含特殊字符密钥
+        inner_args = json.dumps({"query": special_key})
+        call = {"function": {"name": "search_local_files", "arguments": inner_args}}
+        chat_body = {"choices": [{"message": {"tool_calls": [call]}}]}
+        with mock.patch("agent.llm_client._open_url", return_value=FakeHttpResponse(chat_body)):
+            with self.assertRaisesRegex(RuntimeError, "敏感信息") as err:
+                client.chat([])
+        self.assertNotIn(special_key, str(err.exception))
+
+        # 正文与思维链
+        for message in (
+            {"content": f"泄漏：{special_key}"},
+            {"content": "ok", "reasoning_content": f"思考：{special_key}"},
+        ):
+            body = {"choices": [{"message": message}]}
+            with mock.patch("agent.llm_client._open_url", return_value=FakeHttpResponse(body)):
+                with self.assertRaisesRegex(RuntimeError, "敏感信息"):
+                    client.chat([])
+
+    def test_proxy_connect_restores_tls_handshake_timeout(self) -> None:
+        """经 HTTP 代理 CONNECT 后，TLS 握手 socket 超时应恢复为剩余预算而非 0.25s。"""
+        import socket
+        import ssl
+        import threading
+        import urllib.request
+        from agent.llm_client import _open_url
+
+        proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(1)
+        proxy_port = proxy.getsockname()[1]
+        self.addCleanup(proxy.close)
+
+        def serve_proxy() -> None:
+            try:
+                conn, _ = proxy.accept()
+                with conn:
+                    conn.settimeout(5)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve_proxy, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+
+        seen_timeouts: list[float | None] = []
+
+        def fake_wrap(self_ctx, sock, **kwargs):
+            seen_timeouts.append(sock.gettimeout())
+            raise OSError("stop-after-checking-timeout")
+
+        req = urllib.request.Request("https://gateway.example.com/v1/models", method="GET")
+        req.deadline = __import__("time").monotonic() + 120.0
+        req.stop = None
+        proxy_env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{proxy_port}",
+            "https_proxy": f"http://127.0.0.1:{proxy_port}",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }
+        with mock.patch.dict(os.environ, proxy_env, clear=False), \
+                mock.patch.object(ssl.SSLContext, "wrap_socket", fake_wrap):
+            with self.assertRaises(Exception):
+                _open_url(req, timeout=120.0)
+
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertIsNotNone(seen_timeouts[0])
+        self.assertGreater(seen_timeouts[0], 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()
