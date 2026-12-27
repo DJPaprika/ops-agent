@@ -1,11 +1,12 @@
 ﻿# start_llm.ps1 —— 启动本地 llama-server（提供 OpenAI 兼容接口）
 # 用法：powershell -ExecutionPolicy Bypass -File .\start_llm.ps1
 # 可选参数：-ModelPath / -ServerExe / -Port / -Ngl / -CtxSize / -ExtraArgs / -Alias
-# -Alias 默认 Qwen3.5-9B，可用环境变量 OPS_AGENT_LLM_MODEL 覆盖（与 config.toml 默认模型名保持一致）
+# 亦可通过环境变量 MODEL_PATH / SERVER_BIN / OPS_AGENT_LLM_MODEL 覆盖
+# -Alias 默认 Qwen3.5-9B（与 config.toml 默认模型名保持一致）
 [CmdletBinding()]
 param(
-    [string]$ModelPath = 'D:\workspace\tools\llm\models\Qwen3.5-9B-Q4_K_M.gguf',
-    [string]$ServerExe = 'D:\toolchains\llama.cpp\llama-server.exe',
+    [string]$ModelPath = $(if ($env:MODEL_PATH) { $env:MODEL_PATH } else { '.\models\Qwen3.5-9B-Q4_K_M.gguf' }),
+    [string]$ServerExe = $(if ($env:SERVER_BIN) { $env:SERVER_BIN } else { 'llama-server.exe' }),
     [int]$Port = 8080,
     [int]$Ngl = 99,
     [int]$CtxSize = 16384,
@@ -23,11 +24,16 @@ function Stop-WithError {
 }
 
 if (-not (Test-Path -LiteralPath $ServerExe -PathType Leaf)) {
-    Stop-WithError "未找到 llama-server.exe：$ServerExe`n请用 -ServerExe 指定实际路径。"
+    $resolvedCmd = Get-Command -Name $ServerExe -ErrorAction SilentlyContinue
+    if ($resolvedCmd -and $resolvedCmd.Source) {
+        $ServerExe = $resolvedCmd.Source
+    } else {
+        Stop-WithError "未找到 llama-server.exe：$ServerExe`n请将其加入 PATH，或通过 -ServerExe / SERVER_BIN 指定实际路径。"
+    }
 }
 
 if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) {
-    Stop-WithError "未找到模型文件：$ModelPath`n请用 -ModelPath 指定实际路径。"
+    Stop-WithError "未找到模型文件：$ModelPath`n请通过 -ModelPath / MODEL_PATH 指定实际路径。"
 }
 
 Write-Host "[信息] llama-server : $ServerExe"
