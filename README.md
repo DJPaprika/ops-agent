@@ -92,18 +92,15 @@ OPS_AGENT_INGEST_TOKEN=
 
 容器内保留镜像默认监听地址 `0.0.0.0`，通过发布端口限制宿主机的访问范围。直接套用 systemd 模板的 `OPS_AGENT_HOST=127.0.0.1` 会使端口映射无法访问应用。容器内的本地模型地址也指向容器自身。要直接使用宿主机上的 llama.cpp，请用路径 3。容器可连接已授权的 HTTPS 网关。
 
-### 路径 3：纯离线本地模型（`llama.cpp` + GGUF，数据不出本机）
+### 路径 3：纯离线本地模型（任意 OpenAI 兼容 `/v1` 接口，数据不出本机）
 
-1. 启动本地推理服务（默认监听 `127.0.0.1:8080`）：
-   ```powershell
-   # Windows
-   powershell -ExecutionPolicy Bypass -File .\start_llm.ps1
-   ```
+本项目不包含模型权重与推理引擎，可对接任意本地 OpenAI 兼容服务（`llama.cpp` / `Ollama` / `vLLM` / `LM Studio`）：
+
+1. 启动本地推理服务并暴露环回 `/v1` 接口（默认 `http://127.0.0.1:8080/v1`，以 `llama.cpp` 为例）：
    ```bash
-   # Linux / macOS
-   MODEL_PATH=/path/to/Qwen3.5-9B-Q4_K_M.gguf bash ./start_llm.sh
+   llama-server --model /path/to/model.gguf --host 127.0.0.1 --port 8080 --ctx-size 16384 --alias Qwen3.5-9B --jinja
    ```
-   两个启动脚本设置默认模型别名 `Qwen3.5-9B`。可在启动脚本和控制台所在终端都设置 `OPS_AGENT_LLM_MODEL` 以使用同一自定义名称。Linux 脚本支持通过 `MODEL_PATH`、`SERVER_BIN`、`HOST`、`PORT`、`NGL`、`CTX_SIZE` 等环境变量覆盖默认值；本地模型模式下 Base URL 仅允许环回地址。
+   > 若使用自定义端口或模型名，对应调整 `config.toml` 或环境变量 `OPS_AGENT_LLM_BASE_URL` / `OPS_AGENT_LLM_MODEL`；本地模型模式下 Base URL 仅允许环回地址。
 2. 另开终端启动控制台：`python app.py`（Linux 用 `python3 app.py`）。
 
 ### 10 秒上手体验
@@ -251,10 +248,7 @@ docker run -d --name ops-agent \
    sudo systemctl daemon-reload
    sudo systemctl enable --now ops-agent
    ```
-4. 如需在同一台 Linux 主机本地拉起 `llama-server`，使用：
-   ```bash
-   MODEL_PATH=/path/to/model.gguf bash ./start_llm.sh
-   ```
+4. 如需在同一台 Linux 主机启用纯离线推理，请单独启动任意本地 OpenAI 兼容推理服务（如 `llama-server` / `Ollama`，监听 `127.0.0.1:8080`）并在 `ops-agent.env` 中配置对应的 `OPS_AGENT_LLM_BASE_URL` 与 `OPS_AGENT_LLM_MODEL`。
 
 > 启动参数也支持 `--host` 与环境变量 `OPS_AGENT_HOST` / `OPS_AGENT_PORT` 覆盖，默认仍仅监听 `127.0.0.1:8090`。若改用非回环监听，必须同时配置 `OPS_AGENT_ADMIN_TOKEN`。
 
@@ -310,9 +304,9 @@ python -m compileall -q app.py agent web tests
 - **2026-12-26（Linux 与 Docker 适配）**：
   - 在 `agent/tools/local_ops.py` 补齐零依赖 Linux `/proc` 指标采集（CPU 采样、内存回退计算、含括号/空格进程名安全解析）。
   - `app.py` 支持 `--host` 与 `OPS_AGENT_HOST` / `OPS_AGENT_PORT` 环境变量覆盖。
-  - 新增 `Dockerfile`（`python:3.12-slim` 非 root）、`.dockerignore`、`deploy/ops-agent.service`、`deploy/ops-agent.env.example` 与 `start_llm.sh`。
+  - 新增 `Dockerfile`（`python:3.12-slim` 非 root）、`.dockerignore`、`deploy/ops-agent.service` 与 `deploy/ops-agent.env.example`。
   - 新增 `tests/test_linux_ops.py`，覆盖 Linux `/proc` 指标解析与兼容场景。
 - **2026-12-26**：
   - 新增**模型 / 公司网关热切换**（`GET/POST /api/llm/config` + 环境变量 `OPS_AGENT_LLM_*` + 控制台配置弹窗），支持在本地 `llama.cpp` 与公司 OpenAI 兼容网关之间免重启切换；API Key 仅存运行内存并脱敏展示，不落盘不进 Git。
   - 新增 **EDR / SIEM 告警 Webhook 接入**（`POST /api/ingest/alerts`、`GET /api/ingest/files`、`agent/ingest.py`），支持 `Bearer` / `X-API-Key` 鉴权、来源名消毒与 `logs/ingested/` 安全落盘，并在控制台提供已接入文件列表与一键发起分析。
-  - 新增 `tests/test_enterprise.py` 等回归测试及四幕全量交互演示视频与零密钥录制脚本。
+  - 新增 `tests/test_enterprise.py` 等回归测试及四幕全量交互演示视频与 GIF 预览。

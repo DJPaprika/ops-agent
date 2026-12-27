@@ -17,3 +17,5 @@ tmp/
 .dsh-scratch/
 docs/dsh-plan/
 scripts/
+start_llm.ps1
+start_llm.sh
