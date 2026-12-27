@@ -126,6 +126,44 @@ OPS_AGENT_INGEST_TOKEN=
 - 非回环监听（包括 Docker 容器内 `0.0.0.0` 或反向代理后的部署）必须配置独立的 `OPS_AGENT_ADMIN_TOKEN`，并限制宿主机/防火墙暴露范围。
 - 日志与错误响应不记录查询串、令牌明文或完整请求体；管理令牌不会进入 URL。
 
+### 令牌生成与配置步骤
+
+> 仅在本机 `127.0.0.1` 单人体验时，可**跳过管理令牌**（打开首页自动领取本地 Cookie）。部署到 Docker、内网服务器或需要接 EDR 推送时，按以下 4 步配置：
+
+1. **生成两把不同的强随机令牌**（运行两次，天然满足 ≥ 24 位无空格 ASCII 要求，切勿手编弱口令或把两把设成一样）：
+   ```powershell
+   # 第 1 次结果用于 OPS_AGENT_ADMIN_TOKEN，第 2 次结果用于 OPS_AGENT_INGEST_TOKEN
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+   *(Linux / macOS 用 `python3`；不要将真实令牌提交到 Git 或写进 `Dockerfile`。)*
+
+2. **按部署方式注入服务**：
+   - **Windows PowerShell 直接运行**：
+     ```powershell
+     $env:OPS_AGENT_ADMIN_TOKEN  = "<管理令牌>"
+     $env:OPS_AGENT_INGEST_TOKEN = "<接入令牌>"
+     python app.py
+     ```
+   - **Linux / macOS 直接运行**：
+     ```bash
+     export OPS_AGENT_ADMIN_TOKEN="<管理令牌>"
+     export OPS_AGENT_INGEST_TOKEN="<接入令牌>"
+     python3 app.py
+     ```
+   - **Docker / `systemd`**：写入仅管理员可读的私有环境文件（如 `ops-agent.env` 或 `/etc/ops-agent/ops-agent.env`，执行 `chmod 600`），分别通过 `docker run --env-file ./ops-agent.env` 或 `EnvironmentFile=` 加载。
+
+3. **派发与使用**：
+   - **值班人员登录控制台**：通过公司密码库或加密通道将 `OPS_AGENT_ADMIN_TOKEN` 发给授权人员；打开网页弹出「登录 OpsAgent」框后粘贴进入（令牌仅存当前页面内存，刷新后需重输）。
+   - **EDR / SIEM 推送告警**：在天擎 / 亚信 / SIEM 后台 Webhook 设置中填入 `https://<你的地址>/api/ingest/alerts?source=tianqing`，并在请求头配置 `Authorization: Bearer <接入令牌>` 或 `X-API-Key: <接入令牌>`。
+
+4. **快速验证鉴权生效**：
+   ```powershell
+   # 不带令牌访问管理接口，应返回 HTTP 401
+   curl.exe -i http://127.0.0.1:8090/api/sessions
+   # 带上管理令牌访问，应返回 HTTP 200
+   curl.exe -H "Authorization: Bearer <管理令牌>" http://127.0.0.1:8090/api/sessions
+   ```
+
 ## 工具列表
 
 | 工具 | 作用 |
