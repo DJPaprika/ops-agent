@@ -69,7 +69,7 @@
         </button>
       </section>
 
-      <footer class="sidebar-footer">只读工具 · 路径白名单 · 本地运行</footer>
+      <footer class="sidebar-footer">只读工具 · 路径白名单 · v0.2.0</footer>
     </aside>
 
     <main class="chat-area">
@@ -99,6 +99,20 @@
         <button class="primary-button send-button" id="send-button" type="submit">发送</button>
       </form>
     </main>
+  </div>
+
+  <div class="modal-backdrop" id="admin-modal" style="z-index: 100" hidden>
+    <section class="modal modal-compact" role="dialog" aria-modal="true" aria-labelledby="admin-title">
+      <header class="modal-header"><h2 id="admin-title">登录 OpsAgent</h2></header>
+      <form id="admin-form" class="modal-body config-form">
+        <label class="form-field">
+          <span class="form-label">管理令牌</span>
+          <input id="admin-token" type="password" autocomplete="off" required />
+        </label>
+        <p class="form-hint" id="admin-error" aria-live="polite">令牌只保存在当前页面内，刷新后需重新登录。</p>
+        <button type="submit" class="primary-button">进入控制台</button>
+      </form>
+    </section>
   </div>
 
   <div class="modal-backdrop" id="tools-modal" hidden>
@@ -136,7 +150,7 @@
 
           <label class="form-field">
             <span class="form-label">API Key</span>
-            <input type="password" id="llm-api-key" autocomplete="off" placeholder="留空则保留当前已配置 Key" />
+            <input type="password" id="llm-api-key" autocomplete="off" placeholder="仅原网关地址可留空沿用 Key" />
             <span class="form-hint" id="llm-key-hint">本地模式可留空</span>
           </label>
 
@@ -152,12 +166,12 @@
             </label>
             <label class="form-field">
               <span class="form-label">超时（秒）</span>
-              <input type="number" id="llm-timeout" step="5" min="5" value="120" required />
+              <input type="number" id="llm-timeout" step="any" min="0.1" max="600" value="120" required />
             </label>
           </div>
 
           <div class="info-callout">
-            安全提示：API Key 仅保存在当前服务运行内存中，不写入 <code>config.toml</code>，也不进入 Git。如需启动即生效，建议使用环境变量 <code>OPS_AGENT_LLM_*</code>。
+            公司网关会收到当前问题、近期对话和工具返回的日志摘要。请确认已获准外发这些数据。切换影响所有用户后续发起的分析。填写的 API Key 仅驻留服务内存。
           </div>
 
           <div class="form-actions">

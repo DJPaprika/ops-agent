@@ -1,6 +1,7 @@
 ﻿# start_llm.ps1 —— 启动本地 llama-server（提供 OpenAI 兼容接口）
 # 用法：powershell -ExecutionPolicy Bypass -File .\start_llm.ps1
-# 可选参数：-ModelPath / -ServerExe / -Port / -Ngl / -CtxSize / -ExtraArgs
+# 可选参数：-ModelPath / -ServerExe / -Port / -Ngl / -CtxSize / -ExtraArgs / -Alias
+# -Alias 默认 Qwen3.5-9B，可用环境变量 OPS_AGENT_LLM_MODEL 覆盖（与 config.toml 默认模型名保持一致）
 [CmdletBinding()]
 param(
     [string]$ModelPath = 'D:\workspace\tools\llm\models\Qwen3.5-9B-Q4_K_M.gguf',
@@ -8,7 +9,9 @@ param(
     [int]$Port = 8080,
     [int]$Ngl = 99,
     [int]$CtxSize = 16384,
-    [string[]]$ExtraArgs = @()
+    [string[]]$ExtraArgs = @(),
+    # 模型别名：显式传 -Alias 优先，其次用环境变量 OPS_AGENT_LLM_MODEL，最后回退默认值
+    [string]$Alias = $(if ($env:OPS_AGENT_LLM_MODEL) { $env:OPS_AGENT_LLM_MODEL } else { 'Qwen3.5-9B' })
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +34,7 @@ Write-Host "[信息] llama-server : $ServerExe"
 Write-Host "[信息] 模型文件     : $ModelPath"
 Write-Host "[信息] 监听地址     : http://127.0.0.1:$Port/v1"
 Write-Host "[信息] 上下文长度   : $CtxSize，GPU 层数：$Ngl"
+Write-Host "[信息] 模型别名     : $Alias"
 
 $serverArgs = @(
     '--model', $ModelPath,
@@ -38,6 +42,7 @@ $serverArgs = @(
     '--port', "$Port",
     '-ngl', "$Ngl",
     '--ctx-size', "$CtxSize",
+    '--alias', $Alias,
     '--jinja'
 ) + $ExtraArgs
 

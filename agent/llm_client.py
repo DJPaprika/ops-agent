@@ -6,13 +6,18 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
+from urllib.parse import urlsplit
 
 # 匹配 <think>...</think> 思维链块，支持跨行
 _THINK_PATTERN = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
@@ -20,16 +25,118 @@ _THINK_PATTERN = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 _TOOL_CALL_PATTERN = re.compile(r"<tool_call>(.*?)</tool_call>", re.IGNORECASE | re.DOTALL)
 
 
-@dataclass
+class ModelServiceError(RuntimeError):
+    """只包含本地构造的脱敏提示，可直接用于前端错误帧。"""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _ResponseReader(io.RawIOBase):
+    """短周期检查取消状态。底层套接字由 HTTPResponse 原有的文件对象持有。"""
+
+    def __init__(self, sock, owner, deadline: float, stop: threading.Event | None):
+        self.sock = sock
+        self.owner = owner
+        self.deadline = deadline
+        self.stop = stop
+        sock.settimeout(min(0.25, max(0.001, deadline - time.monotonic())))
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        while time.monotonic() < self.deadline and not (self.stop and self.stop.is_set()):
+            try:
+                return self.sock.recv_into(buf)
+            except TimeoutError:
+                continue
+        raise TimeoutError
+
+    def close(self):
+        self.owner.close()
+        super().close()
+
+
+def _open_url(request: urllib.request.Request, *, timeout: float):
+    # 仅替换响应的读取层，保留 urllib 的标准代理、TLS 证书验证与 HTTP 解析。
+    class Response(http.client.HTTPResponse):
+        def __init__(self, sock, *args, **kwargs):
+            super().__init__(sock, *args, **kwargs)
+            self.fp = io.BufferedReader(_ResponseReader(sock, self.fp, request.deadline, request.stop))
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            class Connection(http.client.HTTPConnection):
+                response_class = Response
+            return self.do_open(Connection, req)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            class Connection(http.client.HTTPSConnection):
+                response_class = Response
+            return self.do_open(Connection, req, context=self._context)
+
+    handlers = [_NoRedirect(), Http(), Https()]
+    if urlsplit(request.full_url).hostname in {"127.0.0.1", "localhost", "::1"}:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     """模型服务的连接配置（支持本地 llama.cpp 与公司网关 / OpenAI 兼容 API）。"""
 
     base_url: str = "http://127.0.0.1:8080/v1"
-    api_key: str = "local"
+    api_key: str = field(default="local", repr=False)
     model: str = "Qwen3.5-9B"
     temperature: float = 0.2
     timeout_seconds: float = 120.0
     provider: str = "local"
+
+    def __post_init__(self) -> None:
+        # 初始化、热切换和单轮覆盖超时使用同一入口，避免传入未校验的配置快照。
+        if not all(isinstance(v, str) for v in (self.provider, self.base_url, self.api_key, self.model)):
+            raise ValueError("配置字段类型错误")
+        if any(type(v) not in (int, float) for v in (self.temperature, self.timeout_seconds)):
+            raise ValueError("温度和超时必须是有效数字")
+        if self.provider not in ("local", "gateway"):
+            raise ValueError("provider 仅支持 local / gateway")
+        base = self.base_url.strip().rstrip("/")
+        try:
+            endpoint = urlsplit(base)
+            port = endpoint.port
+        except ValueError:
+            raise ValueError("模型地址格式错误") from None
+        if (not endpoint.hostname or endpoint.username is not None or endpoint.password is not None
+                or "?" in base or "#" in base or "\\" in base or not base.isascii()
+                or not base.isprintable() or " " in base or "%" in endpoint.netloc or port == 0):
+            raise ValueError("模型地址不能带凭据、查询参数或片段")
+        key = self.api_key.strip()
+        if self.provider == "local":
+            if (endpoint.scheme not in {"http", "https"} or
+                    endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}):
+                raise ValueError("本地模型仅允许环回地址")
+            key = "local"
+        else:
+            trusted = {s.strip().lower() for s in os.getenv("OPS_AGENT_GATEWAY_HOSTS", "").split(",") if s.strip()}
+            if endpoint.scheme != "https" or (trusted and endpoint.hostname not in trusted):
+                raise ValueError("请使用允许的 HTTPS 公司网关")
+            if not key or key == "local" or not key.isascii() or not key.isprintable() or " " in key:
+                raise ValueError("请为网关输入有效的独立 API Key")
+        if not self.model.strip() or len(self.model) > 256 or not self.model.isprintable():
+            raise ValueError("模型名称无效")
+        if not 0 <= self.temperature <= 2:
+            raise ValueError("temperature 必须在 0 到 2 之间")
+        if not 0 < self.timeout_seconds <= 600:
+            raise ValueError("超时必须大于 0 且不超过 600 秒")
+        if self.provider == "gateway" and (key in base or key in self.model):
+            raise ValueError("不能将网关密钥放入公开地址或模型名")
+        object.__setattr__(self, "base_url", base)
+        object.__setattr__(self, "api_key", key)
+        object.__setattr__(self, "model", self.model.strip())
 
 
 @dataclass
@@ -136,8 +243,9 @@ class LLMClient:
     """面向 OpenAI 兼容接口的轻量客户端，支持运行时线程安全切换模型/网关。"""
 
     def __init__(self, config: LLMConfig):
-        self.config = config
         self._lock = threading.Lock()
+        self._update_lock = threading.Lock()
+        self.config = config
 
     # ------------------------------------------------------------------
     # 配置快照、脱敏与热切换
@@ -154,107 +262,57 @@ class LLMClient:
         return f"{api_key[:3]}***{api_key[-4:]}"
 
     def _snapshot_config(self) -> LLMConfig:
-        """在锁下复制当前配置快照，避免并发切换引发字段错配。"""
         with self._lock:
-            cfg = self.config
-            return LLMConfig(
-                base_url=cfg.base_url,
-                api_key=cfg.api_key,
-                model=cfg.model,
-                temperature=cfg.temperature,
-                timeout_seconds=cfg.timeout_seconds,
-                provider=cfg.provider,
-            )
+            return self.config  # 冻结对象，整轮复用同一份配置
 
     def get_public_config(self) -> dict[str, Any]:
-        """返回可安全展示给前端的配置视图（不含明文 api_key）。"""
         cfg = self._snapshot_config()
         return {
-            "provider": cfg.provider,
-            "base_url": cfg.base_url,
-            "model": cfg.model,
-            "temperature": cfg.temperature,
-            "timeout_seconds": cfg.timeout_seconds,
+            "provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
+            "temperature": cfg.temperature, "timeout_seconds": cfg.timeout_seconds,
             "has_api_key": bool(cfg.api_key and cfg.api_key != "local"),
             "api_key_masked": self.mask_api_key(cfg.api_key),
         }
 
-    def update_config(
-        self,
-        *,
-        provider: str | None = None,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        model: str | None = None,
-        temperature: float | int | str | None = None,
-        timeout_seconds: float | int | str | None = None,
-    ) -> dict[str, Any]:
-        """校验并在运行内存中热切换模型配置，返回脱敏后的最新配置。"""
-        with self._lock:
-            current = self.config
-            next_provider = current.provider if provider is None else str(provider).strip().lower()
-            if next_provider not in ("local", "gateway"):
-                raise ValueError("provider 仅支持 'local' 或 'gateway'")
+    def _candidate(self, *, provider=None, base_url=None, api_key=None, model=None,
+                   temperature=None, timeout_seconds=None) -> LLMConfig:
+        current = self._snapshot_config()
+        if any(x is not None and not isinstance(x, str) for x in (provider, base_url, api_key, model)):
+            raise ValueError("配置字段类型错误")
+        mode = current.provider if provider is None else provider.strip().lower()
+        base = current.base_url if base_url is None else base_url.strip().rstrip("/")
+        key = (api_key or "").strip()
+        if not key and (mode, base) == (current.provider, current.base_url):
+            key = current.api_key
+        if isinstance(temperature, bool) or isinstance(timeout_seconds, bool):
+            raise ValueError("温度和超时必须是有效数字")
+        try:
+            temp = current.temperature if temperature is None else float(temperature)
+            timeout = current.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("温度和超时必须是有效数字") from None
+        return LLMConfig(
+            provider=mode, base_url=base, api_key=key, model=current.model if model is None else model,
+            temperature=temp, timeout_seconds=timeout,
+        )
 
-            next_base_url = current.base_url if base_url is None else str(base_url).strip()
-            if not (next_base_url.startswith("http://") or next_base_url.startswith("https://")):
-                raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+    def update_config(self, **changes) -> dict[str, Any]:
+        """仅供程序内直接替换。控制台使用 configure_checked 先验证再发布。"""
+        with self._update_lock:
+            candidate = self._candidate(**changes)
+            with self._lock:
+                self.config = candidate
+            return self.get_public_config()
 
-            next_model = current.model if model is None else str(model).strip()
-            if not next_model:
-                raise ValueError("model 不能为空")
+    def configure_checked(self, **changes) -> dict[str, Any]:
+        with self._update_lock:
+            candidate = self._candidate(**changes)
+            health = self.health_check(cfg=candidate)
+            if health.get("ok"):
+                with self._lock:
+                    self.config = candidate
+            return {"ok": bool(health.get("ok")), "config": self.get_public_config(), "health": health}
 
-            if temperature is None:
-                next_temperature = current.temperature
-            else:
-                try:
-                    next_temperature = float(temperature)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("temperature 必须是数字") from exc
-                if not (0.0 <= next_temperature <= 2.0):
-                    raise ValueError("temperature 必须在 0.0 到 2.0 之间")
-
-            if timeout_seconds is None:
-                next_timeout = current.timeout_seconds
-            else:
-                try:
-                    next_timeout = float(timeout_seconds)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("timeout_seconds 必须是数字") from exc
-                if next_timeout <= 0:
-                    raise ValueError("timeout_seconds 必须大于 0")
-
-            # api_key 留空时保留原有 Key；切换到 local 且原 key 为空时回填 "local"
-            if api_key is None or str(api_key).strip() == "":
-                next_api_key = current.api_key
-                if next_provider == "local" and not next_api_key:
-                    next_api_key = "local"
-            else:
-                next_api_key = str(api_key).strip()
-
-            self.config = LLMConfig(
-                base_url=next_base_url,
-                api_key=next_api_key,
-                model=next_model,
-                temperature=next_temperature,
-                timeout_seconds=next_timeout,
-                provider=next_provider,
-            )
-            cfg = self.config
-
-        return {
-            "provider": cfg.provider,
-            "base_url": cfg.base_url,
-            "model": cfg.model,
-            "temperature": cfg.temperature,
-            "timeout_seconds": cfg.timeout_seconds,
-            "has_api_key": bool(cfg.api_key and cfg.api_key != "local"),
-            "api_key_masked": self.mask_api_key(cfg.api_key),
-        }
-
-    # ------------------------------------------------------------------
-    # 内部工具方法
-    # ------------------------------------------------------------------
     @staticmethod
     def _build_endpoint(base_url: str, path: str) -> str:
         return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
@@ -271,53 +329,61 @@ class LLMClient:
         method: str = "GET",
         *,
         cfg: LLMConfig | None = None,
+        stop: threading.Event | None = None,
     ) -> dict[str, Any]:
         """发起 HTTP 请求并解析 JSON 响应，失败时抛出 RuntimeError。"""
         active = cfg or self._snapshot_config()
-        headers = {
-            "Authorization": f"Bearer {active.api_key}",
-            "Content-Type": "application/json",
-        }
-        data: bytes | None = None
-        if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        data = None if payload is None else json.dumps(
+            payload, ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method=method)
+        request.add_header("Content-Type", "application/json")
+        if active.provider == "gateway":
+            if url not in {self._build_endpoint(active.base_url, p) for p in ("models", "chat/completions")}:
+                raise ModelServiceError("模型请求与当前网关地址不匹配")
+            request.add_unredirected_header("Authorization", f"Bearer {active.api_key}")
+        limit = 2 * 1024 * 1024
+        request.deadline = time.monotonic() + active.timeout_seconds
+        request.stop = stop
         try:
-            with urllib.request.urlopen(request, timeout=active.timeout_seconds) as response:
-                body = response.read().decode("utf-8", errors="replace")
+            with _open_url(request, timeout=active.timeout_seconds) as response:
+                body = response.read(limit + 1)
+                remaining = getattr(response, "length", None)
+                if isinstance(remaining, int) and remaining > 0 and len(body) <= limit:
+                    raise ModelServiceError("模型响应正文不完整")
         except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # pragma: no cover - 读取错误体失败时忽略
-                detail = ""
-            err = RuntimeError(
-                f"LLM 服务返回 HTTP {exc.code}：{detail[:500] or exc.reason}（地址：{url}）"
-            )
+            exc.close()
+            err = ModelServiceError(f"模型服务返回 HTTP {exc.code}")
             err.status_code = exc.code  # type: ignore[attr-defined]
-            raise err from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"无法连接 LLM 服务：{exc.reason}（地址：{url}）") from exc
-        except TimeoutError as exc:
-            raise RuntimeError(f"LLM 请求超时（{active.timeout_seconds} 秒）：{url}") from exc
-        except OSError as exc:
-            raise RuntimeError(f"LLM 请求失败：{exc}（地址：{url}）") from exc
-
+            raise err from None
+        except TimeoutError:
+            raise ModelServiceError("模型请求超时") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise ModelServiceError("模型请求失败，请检查地址、证书及网络") from None
+        if time.monotonic() > request.deadline:
+            raise ModelServiceError("模型请求超时")
+        if len(body) > limit:
+            raise ModelServiceError("模型响应超过 2 MiB 上限")
         try:
-            parsed = json.loads(body)
-        except ValueError as exc:
-            raise RuntimeError(f"LLM 返回内容不是合法 JSON：{body[:500]}") from exc
+            # 避免网关异常回显凭据进入 SSE、历史记录或错误日志。
+            text = body.decode("utf-8")
+            if active.provider == "gateway" and active.api_key in text:
+                raise ModelServiceError("模型响应包含敏感信息，已阻止返回")
+            parsed = json.loads(text)
+            normalized = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+            normalized.encode("utf-8")
+            if active.provider == "gateway" and active.api_key in normalized:
+                raise ModelServiceError("模型响应包含敏感信息，已阻止返回")
+        except (ValueError, RecursionError):
+            raise ModelServiceError("模型服务未返回有效 JSON") from None
         if not isinstance(parsed, dict):
-            raise RuntimeError(f"LLM 返回结构异常，期望 JSON 对象：{body[:500]}")
+            raise ModelServiceError("模型响应结构错误")
         return parsed
 
-    # ------------------------------------------------------------------
-    # 对外接口
-    # ------------------------------------------------------------------
-    def health_check(self) -> dict[str, Any]:
+    def health_check(self, *, cfg: LLMConfig | None = None) -> dict[str, Any]:
         """探测模型服务是否可用，并返回可用模型列表。"""
-        cfg = self._snapshot_config()
+        cfg = cfg or self._snapshot_config()
+        cfg = replace(cfg, timeout_seconds=min(cfg.timeout_seconds, 4.0))
         base_url = cfg.base_url
         try:
             data = self._request_json(self._build_endpoint(base_url, "models"), cfg=cfg)
@@ -330,7 +396,8 @@ class LLMClient:
                     "base_url": base_url,
                     "provider": cfg.provider,
                     "model": cfg.model,
-                    "note": "网关未开放 /models 列表接口，已按配置模型就绪",
+                    "verified": False,
+                    "note": "网关未开放模型列表，对话能力尚未验证",
                 }
             if status_code in (401, 403):
                 return {
@@ -342,14 +409,15 @@ class LLMClient:
                 }
             return {
                 "ok": False,
-                "error": str(exc),
+                "error": f"模型探测失败（HTTP {status_code}）" if status_code else "模型探测失败，请检查网络与服务",
                 "base_url": base_url,
                 "provider": cfg.provider,
                 "model": cfg.model,
             }
 
         models: list[str] = []
-        for item in data.get("data") or []:
+        items = data.get("data")
+        for item in items if isinstance(items, list) else []:
             if isinstance(item, dict):
                 model_id = item.get("id")
                 if isinstance(model_id, str) and model_id:
@@ -357,8 +425,11 @@ class LLMClient:
             elif isinstance(item, str):
                 models.append(item)
         return {
-            "ok": True,
-            "models": models,
+            "ok": bool(models),
+            "verified": cfg.model in models,
+            "note": "" if cfg.model in models else "配置的模型不在目录中，请确认模型别名",
+            "error": "" if models else "模型列表为空",
+            "models": models[:50],
             "base_url": base_url,
             "provider": cfg.provider,
             "model": cfg.model,
@@ -368,9 +439,10 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *, cfg: LLMConfig | None = None, stop: threading.Event | None = None,
     ) -> LLMResponse:
         """发起一次对话补全请求，并解析出正文、思维链与工具调用。"""
-        cfg = self._snapshot_config()
+        cfg = cfg or self._snapshot_config()
         payload: dict[str, Any] = {
             "model": cfg.model,
             "messages": messages,
@@ -386,21 +458,32 @@ class LLMClient:
             payload=payload,
             method="POST",
             cfg=cfg,
+            stop=stop,
         )
 
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise RuntimeError(f"LLM 返回缺少 choices 字段：{json.dumps(data, ensure_ascii=False)[:500]}")
+            raise ModelServiceError("LLM 返回缺少 choices 字段")
         first_choice = choices[0]
         if not isinstance(first_choice, dict):
-            raise RuntimeError("LLM 返回的 choices[0] 结构异常")
+            raise ModelServiceError("LLM 返回的 choices[0] 结构异常")
+        if first_choice.get("finish_reason") in ("length", "content_filter"):
+            raise ModelServiceError("模型回复不完整，已停止本轮，请缩短上下文或检查网关限制")
         message = first_choice.get("message")
         if not isinstance(message, dict):
-            raise RuntimeError("LLM 返回的 choices[0].message 结构异常")
+            raise ModelServiceError("LLM 返回的 choices[0].message 结构异常")
 
         raw_content = message.get("content") or ""
-        if not isinstance(raw_content, str):
-            raw_content = str(raw_content)
+        if isinstance(raw_content, list):
+            if any(not isinstance(part, dict) or not isinstance(part.get("text"), str)
+                   for part in raw_content):
+                raise ModelServiceError("不支持的模型回复内容")
+            raw_content = "\n".join(part["text"] for part in raw_content)
+        if not isinstance(raw_content, str) or len(raw_content) > 65536:
+            raise ModelServiceError("模型正文格式异常或过长，请缩小分析范围")
+        lower = raw_content.lower()
+        if lower.count("<think>") > 32 or lower.count("<tool_call>") > 32:
+            raise ModelServiceError("模型回复标签数量异常")
 
         content, think_reasoning = split_think_tags(raw_content)
         reasoning_parts: list[str] = []
@@ -413,6 +496,8 @@ class LLMClient:
 
         tool_calls: list[ToolCall] = []
         native_calls = message.get("tool_calls")
+        if native_calls and (not isinstance(native_calls, list) or len(native_calls) > 32):
+            raise ModelServiceError("模型工具调用列表格式或数量异常")
         if isinstance(native_calls, list):
             for index, item in enumerate(native_calls, start=1):
                 if not isinstance(item, dict):
@@ -435,8 +520,23 @@ class LLMClient:
                 )
 
         if not tool_calls:
-            tool_calls, content = parse_fallback_tool_calls(content)
+            fallback, remaining = parse_fallback_tool_calls(content)
+            if fallback and not remaining:
+                tool_calls, content = fallback, ""
 
+        # 网关可能将工具参数再次编码为 JSON 字符串，必须在解包后复查。
+        for call in tool_calls:
+            if len(call.id) > 256 or len(call.name) > 128:
+                raise ModelServiceError("模型工具标识过长")
+            try:
+                args = json.dumps(call.arguments, ensure_ascii=False, allow_nan=False)
+                args.encode("utf-8")
+            except (ValueError, RecursionError):
+                raise ModelServiceError("工具参数包含无效的 JSON 数据") from None
+            if cfg.provider == "gateway" and any(cfg.api_key in v for v in (call.id, call.name, args)):
+                raise ModelServiceError("工具参数包含敏感信息，已阻止执行")
+        if cfg.provider == "gateway" and (cfg.api_key in content or cfg.api_key in reasoning):
+            raise ModelServiceError("模型回复包含敏感信息，已阻止返回")
         return LLMResponse(
             content=content.strip(),
             reasoning=reasoning.strip(),

@@ -10,15 +10,20 @@
 安全红线：
 - 本脚本绝不硬编码或落盘任何真实 API Key / Token；
 - 运行前请通过环境变量传入 `DEMO_GATEWAY_API_KEY`（可选覆盖 `DEMO_GATEWAY_URL`、`DEMO_GATEWAY_MODEL`）；
-- 所有临时文件、临时数据库与演示用 `logs/ingested/tianqing_demo_*.jsonl` 均在结束时自动清理。
+- 所有演示告警和临时文件仅在 tmp/ 下的本次录制目录内生成，结束后自动清理。
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import secrets
 import shutil
+import ssl
+import tempfile
+from contextlib import ExitStack
 import socket
 import subprocess
 import sys
@@ -32,12 +37,6 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEMO_DIR = PROJECT_ROOT / "docs" / "demo"
 TMP_DIR = PROJECT_ROOT / "tmp"
-FRAMES_DIR = TMP_DIR / "demo_full_frames"
-DEMO_DB = TMP_DIR / "demo_full.db"
-DEMO_CONFIG = TMP_DIR / "demo_full_config.toml"
-STARTUP_LOG = TMP_DIR / "demo_startup.log"
-INGEST_DIR = PROJECT_ROOT / "logs" / "ingested"
-
 MP4_PATH = DEMO_DIR / "ops-agent-full-demo.mp4"
 GIF_PATH = DEMO_DIR / "ops-agent-full-demo.gif"
 PREVIEW_PATH = DEMO_DIR / "ops-agent-full-preview.png"
@@ -56,33 +55,172 @@ STEP2_REASONING = (
     "我已经获取了告警统计数据，接下来调用 generate_incident_report 工具生成 Markdown 格式的白班值班日报。"
 )
 
-STEP3_REASONING = (
-    "已成功解析告警文件并生成白班值班日报，现在向用户呈现清晰的分析结论与处置建议。"
+EDR_STEP1_REASONING = (
+    "用户要求分析新接入的 EDR 告警文件并生成值班日报。"
+    "我先调用 parse_security_alerts 读取该文件并获取本轮 result_id。"
 )
 
-FINAL_SAMPLE_ANSWER = """已完成对 `sample_data/endpoint_alerts.jsonl` 的终端安全告警分析，并生成白班值班日报。
+EDR_STEP2_REASONING = (
+    "已完成全量告警统计并拿到 result_id，"
+    "接下来直接通过 result_id 引用交给 generate_incident_report 生成可信值班日报，"
+    "避免模型重复抄写大段 JSON。"
+)
 
-## 📊 告警概览
 
-- **告警总数**：12 条
-- **按级别**：中 5，高 4，低 3
-- **按状态**：已闭环 5，处理中 4，未闭环 3
-- **按类型**：病毒木马查杀 4，违规外联 3，双网卡告警 3，绕过准入认证 2
-- **重点主机**：KM-IV-PC012(2)，KM-V-SRV004(2)，KM-IV-PC031(1)，KM-IV-PC018(1)，KM-V-SRV002(1)
+def _find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    git_openssl = Path(r"C:\Program Files\Git\usr\bin\openssl.exe")
+    if git_openssl.is_file():
+        return str(git_openssl)
+    raise FileNotFoundError("未找到 openssl 可执行文件，无法生成临时自签 TLS 证书")
 
-## ⚠️ 违规外联清单（3 条）
 
-| 时间 | 主机 | IP | 级别 | 状态 | 详情 |
-|------|------|-----|------|------|------|
-| 2026-03-02 08:41:12 | KM-IV-PC012 | 10.12.34.12 | 高 | 未闭环 | 终端检测到通过手机热点访问互联网，目标地址 203.0.113.24:443，已触发外联阻断策略但未确认责任人 |
-| 2026-03-02 09:15:37 | KM-IV-PC031 | 10.12.34.31 | 高 | 处理中 | 终端同时连接内网与 4G 上网卡，检测到 DNS 请求发往 114.114.114.114，已通知使用人现场确认 |
-| 2026-03-02 17:26:41 | KM-IV-PC022 | 10.12.34.22 | 中 | 处理中 | 终端安装第三方代理软件绕过网关审计，已卸载代理并核查访问记录 |
+def _generate_self_signed_cert(work_dir: Path) -> tuple[Path, Path]:
+    """在临时目录生成 1 天有效期的 localhost 自签证书（仅用于本地演示 TLS 校验）。"""
+    openssl_bin = _find_openssl()
+    cert_path = work_dir / "gateway.crt"
+    key_path = work_dir / "gateway.key"
+    run_cmd(
+        [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "1",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ]
+    )
+    return cert_path, key_path
 
-## 💡 处置建议
 
-1. **违规外联类**：优先断网隔离，保留现场证据后再恢复，确认责任人。
-2. **未闭环告警**：逐条确认责任人，当班内完成初步定位。
-3. **交班前**：复核所有处理中告警进展，未完成须在交班说明中标注。"""
+def _extract_jsonl_path(messages: list[dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = str(msg.get("content") or "")
+            match = re.search(r"[\w./-]+\.jsonl", content)
+            if match:
+                return match.group(0)
+    return "sample_data/endpoint_alerts.jsonl"
+
+
+def _make_https_gateway_handler(expected_key: str, model_name: str) -> type[BaseHTTPRequestHandler]:
+    """构造绑定独立凭据与模型名的本地 HTTPS 企业网关演示处理器。"""
+
+    class _LocalHTTPSGatewayHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            auth = (self.headers.get("Authorization") or "").strip()
+            parts = auth.split(None, 1)
+            token = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+            if not token or not hmac.compare_digest(token, expected_key):
+                self._send_json({"error": {"message": "invalid api key"}}, status=401)
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+            if self.path.rstrip("/").endswith("/models"):
+                self._send_json({"object": "list", "data": [{"id": model_name}]})
+                return
+            self._send_json({"error": "not found"}, status=404)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            messages = body.get("messages") or []
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            stage = len(tool_msgs)
+            target_file = _extract_jsonl_path(messages)
+
+            if stage == 0:
+                time.sleep(0.9)
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": EDR_STEP1_REASONING,
+                    "tool_calls": [
+                        {
+                            "id": "call_gw_1",
+                            "type": "function",
+                            "function": {
+                                "name": "parse_security_alerts",
+                                "arguments": json.dumps(
+                                    {"file_path": target_file},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                }
+            elif stage == 1:
+                time.sleep(1.0)
+                last_raw = tool_msgs[-1].get("content") or "{}"
+                try:
+                    parsed = json.loads(last_raw)
+                except (TypeError, ValueError):
+                    parsed = {}
+                summary = parsed.get("result") if isinstance(parsed, dict) else {}
+                if not isinstance(summary, dict):
+                    summary = {}
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": EDR_STEP2_REASONING,
+                    "tool_calls": [
+                        {
+                            "id": "call_gw_2",
+                            "type": "function",
+                            "function": {
+                                "name": "generate_incident_report",
+                                "arguments": json.dumps(
+                                    {
+                                        "title": "EDR 实时接入告警研判日报",
+                                        "result_id": summary.get("result_id", ""),
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                }
+            else:
+                msg = {"role": "assistant", "content": "报告未生成，请检查工具结果。"}
+
+            self._send_json(
+                {
+                    "id": "chatcmpl-https-gw-demo",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                }
+            )
+
+    return _LocalHTTPSGatewayHandler
 
 
 def pick_free_port() -> int:
@@ -107,7 +245,7 @@ class LocalLLMStubHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.rstrip("/").endswith("/models"):
-            self._send_json({"object": "list", "data": [{"id": "Qwen3.5-9B-Q4_K_M.gguf"}]})
+            self._send_json({"object": "list", "data": [{"id": "Qwen3.5-9B"}]})
             return
         self._send_json({"error": "not found"}, status=404)
 
@@ -159,7 +297,7 @@ class LocalLLMStubHandler(BaseHTTPRequestHandler):
                         "function": {
                             "name": "generate_incident_report",
                             "arguments": json.dumps(
-                                {"title": "白班值班安全告警日报", "summary_data": summary},
+                                {"title": "白班值班安全告警日报", "result_id": summary.get("result_id", "")},
                                 ensure_ascii=False,
                             ),
                         },
@@ -167,12 +305,7 @@ class LocalLLMStubHandler(BaseHTTPRequestHandler):
                 ],
             }
         else:
-            time.sleep(1.0)
-            msg = {
-                "role": "assistant",
-                "content": FINAL_SAMPLE_ANSWER,
-                "reasoning_content": STEP3_REASONING,
-            }
+            msg = {"role": "assistant", "content": "报告未生成，请检查工具结果。"}
 
         self._send_json(
             {
@@ -183,21 +316,12 @@ class LocalLLMStubHandler(BaseHTTPRequestHandler):
         )
 
 
-def remove_sqlite_files(db_path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        target = Path(f"{db_path}{suffix}")
-        if target.exists():
-            try:
-                target.unlink()
-            except OSError:
-                pass
-
-
 def wait_for_health(url: str, timeout: float = 15.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2.0) as resp:
+            with opener.open(url, timeout=2.0) as resp:
                 if resp.status == 200:
                     return
         except Exception:
@@ -268,31 +392,56 @@ def encode_outputs(concat_path: Path) -> None:
 def main() -> int:
     os.chdir(PROJECT_ROOT)
     gateway_key = os.environ.get("DEMO_GATEWAY_API_KEY", "").strip()
-    if not gateway_key:
-        print("[错误] 请先设置环境变量 DEMO_GATEWAY_API_KEY（严禁在脚本中硬编码真实密钥）", file=sys.stderr)
-        return 1
-
+    use_local_tls_gateway = not gateway_key
     gateway_url = os.environ.get("DEMO_GATEWAY_URL", "https://api.deepseek.com/v1").strip()
     gateway_model = os.environ.get("DEMO_GATEWAY_MODEL", "deepseek-flash").strip()
     ingest_token = secrets.token_hex(12)
 
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     DEMO_DIR.mkdir(parents=True, exist_ok=True)
-    if FRAMES_DIR.exists():
-        shutil.rmtree(FRAMES_DIR, ignore_errors=True)
-    FRAMES_DIR.mkdir(parents=True, exist_ok=True)
-    remove_sqlite_files(DEMO_DB)
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=TMP_DIR, prefix="full-demo-")))
+        frames = work / "frames"
+        frames.mkdir()
+        config = work / "config.toml"
+        startup_log = work / "startup.log"
+        # 目录尾部沿用 logs/ingested，前端的展示路径和工具解析保持一致。
+        relative = work.relative_to(PROJECT_ROOT).as_posix()
+        ingest_dir = relative + "/logs/ingested"
 
-    # 1. 启动临时本地 LLM 模拟桩线程（仅服务 Step 2 本地模型回放）
-    stub_server = ThreadingHTTPServer(("127.0.0.1", 0), LocalLLMStubHandler)
-    stub_port = stub_server.server_address[1]
-    stub_thread = threading.Thread(target=stub_server.serve_forever, daemon=True)
-    stub_thread.start()
+        stub_server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), LocalLLMStubHandler))
+        stub_port = stub_server.server_address[1]
+        stub_thread = threading.Thread(target=stub_server.serve_forever, daemon=True)
+        stub_thread.start()
+        stack.callback(stub_thread.join, 3)
+        stack.callback(stub_server.shutdown)
 
-    # 2. 写入临时配置文件（绝不含任何真实密钥）
-    app_port = pick_free_port()
-    DEMO_CONFIG.write_text(
-        f"""[llm]
+        ssl_cert_file: Path | None = None
+        gateway_hosts_override: str | None = None
+        if use_local_tls_gateway:
+            gateway_key = f"sk-demo-{secrets.token_hex(12)}"
+            gateway_model = os.environ.get("DEMO_GATEWAY_MODEL", "corp-sec-llm").strip() or "corp-sec-llm"
+            cert_path, key_path = _generate_self_signed_cert(work)
+            ssl_cert_file = cert_path
+            gateway_hosts_override = "localhost"
+
+            gw_handler = _make_https_gateway_handler(gateway_key, gateway_model)
+            gw_server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), gw_handler))
+            tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            gw_server.socket = tls_ctx.wrap_socket(gw_server.socket, server_side=True)
+            gw_port = gw_server.server_address[1]
+            gw_thread = threading.Thread(target=gw_server.serve_forever, daemon=True)
+            gw_thread.start()
+            stack.callback(gw_thread.join, 3)
+            stack.callback(gw_server.shutdown)
+            gateway_url = f"https://localhost:{gw_port}/v1"
+            print(f"[信息] 已启用本地自签 TLS 企业网关演示服务：{gateway_url}（模型：{gateway_model}）")
+
+        # 2. 写入临时配置文件（绝不含任何真实密钥）
+        app_port = pick_free_port()
+        config.write_text(
+            f"""[llm]
 provider = "local"
 base_url = "http://127.0.0.1:{stub_port}/v1"
 api_key = "local"
@@ -303,46 +452,52 @@ timeout_seconds = 120.0
 [agent]
 max_steps = 6
 max_obs_chars = 4000
-allowed_roots = ["sample_data", "logs"]
+allowed_roots = ["sample_data", "{ingest_dir}"]
 
 [ingest]
 enabled = true
 token = ""
-target_dir = "logs/ingested"
+target_dir = "{ingest_dir}"
 max_body_bytes = 2097152
 max_batch_size = 500
 
 [server]
 host = "127.0.0.1"
 port = {app_port}
-db_path = "tmp/demo_full.db"
+db_path = "{relative}/demo.db"
 """,
-        encoding="utf-8",
-    )
+            encoding="utf-8",
+        )
 
-    # 3. 以真实子进程启动原版 app.py（捕获真实启动日志用于 Step 1 终端画面）
-    app_env = dict(os.environ)
-    app_env["OPS_AGENT_INGEST_TOKEN"] = ingest_token
-    app_env["PYTHONUNBUFFERED"] = "1"
-    app_env["PYTHONIOENCODING"] = "utf-8"
+        # 3. 以真实子进程启动原版 app.py（捕获真实启动日志用于 Step 1 终端画面）
+        app_env = {k: v for k, v in os.environ.items() if not k.startswith(("OPS_AGENT_", "DEMO_"))}
+        if gateway_hosts_override:
+            app_env["OPS_AGENT_GATEWAY_HOSTS"] = gateway_hosts_override
+        elif os.getenv("OPS_AGENT_GATEWAY_HOSTS"):
+            app_env["OPS_AGENT_GATEWAY_HOSTS"] = os.environ["OPS_AGENT_GATEWAY_HOSTS"]
+        if ssl_cert_file is not None:
+            app_env["SSL_CERT_FILE"] = str(ssl_cert_file)
+        app_env["OPS_AGENT_INGEST_TOKEN"] = ingest_token
+        app_env["PYTHONUNBUFFERED"] = "1"
+        app_env["PYTHONIOENCODING"] = "utf-8"
 
-    startup_fp = STARTUP_LOG.open("w", encoding="utf-8")
-    app_proc = subprocess.Popen(
-        [sys.executable, str(PROJECT_ROOT / "app.py"), "--config", str(DEMO_CONFIG), "--port", str(app_port)],
-        cwd=str(PROJECT_ROOT),
-        env=app_env,
-        stdout=startup_fp,
-        stderr=subprocess.STDOUT,
-    )
+        startup_fp = stack.enter_context(startup_log.open("w", encoding="utf-8"))
+        app_proc = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "app.py"), "--config", str(config), "--port", str(app_port)],
+            cwd=str(PROJECT_ROOT),
+            env=app_env,
+            stdout=startup_fp,
+            stderr=subprocess.STDOUT,
+        )
 
-    try:
+        stack.callback(_stop_app, app_proc)
         app_url = f"http://127.0.0.1:{app_port}/"
-        wait_for_health(f"http://127.0.0.1:{app_port}/api/health", timeout=15.0)
+        wait_for_health(f"http://127.0.0.1:{app_port}/api/live", timeout=15.0)
         startup_fp.flush()
         print(f"[信息] 真实 app.py 子进程已启动：{app_url}")
 
         # 4. 通过环境变量透传敏感值给 CDP 录制驱动（不写入命令行参数）
-        cdp_env = dict(os.environ)
+        cdp_env = app_env.copy()
         cdp_env["DEMO_GATEWAY_API_KEY"] = gateway_key
         cdp_env["DEMO_INGEST_TOKEN"] = ingest_token
 
@@ -351,19 +506,19 @@ db_path = "tmp/demo_full.db"
                 "node",
                 str(CDP_SCRIPT),
                 "--url", app_url,
-                "--out-dir", str(FRAMES_DIR),
+                "--out-dir", str(frames),
                 "--preview", str(PREVIEW_PATH),
                 "--gateway-url", gateway_url,
                 "--gateway-model", gateway_model,
                 "--ingest-url", f"http://127.0.0.1:{app_port}/api/ingest/alerts",
-                "--startup-log-file", str(STARTUP_LOG),
+                "--startup-log-file", str(startup_log),
             ],
             cwd=PROJECT_ROOT,
             env=cdp_env,
         )
         print(f"[CDP 完成] {proc.stdout.strip()}")
 
-        concat_path = FRAMES_DIR / "frames.ffconcat"
+        concat_path = frames / "frames.ffconcat"
         if not concat_path.is_file():
             raise FileNotFoundError(f"未生成帧清单：{concat_path}")
 
@@ -372,35 +527,16 @@ db_path = "tmp/demo_full.db"
         print(f"[成品] GIF : {GIF_PATH} ({GIF_PATH.stat().st_size / 1024 / 1024:.2f} MB)")
         print(f"[成品] PNG : {PREVIEW_PATH} ({PREVIEW_PATH.stat().st_size / 1024:.1f} KB)")
         return 0
-    finally:
-        app_proc.terminate()
+
+
+def _stop_app(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
         try:
-            app_proc.wait(timeout=5)
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            app_proc.kill()
-        startup_fp.close()
-
-        stub_server.shutdown()
-        stub_server.server_close()
-        stub_thread.join(timeout=3)
-
-        # 清理演示产生的所有临时文件及本次演示写入的 tianqing_demo_*.jsonl
-        for path in (DEMO_CONFIG, STARTUP_LOG):
-            if path.exists():
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        remove_sqlite_files(DEMO_DB)
-        if FRAMES_DIR.exists():
-            shutil.rmtree(FRAMES_DIR, ignore_errors=True)
-        if INGEST_DIR.is_dir():
-            for demo_file in INGEST_DIR.glob("tianqing_demo_*.jsonl"):
-                try:
-                    demo_file.unlink()
-                except OSError:
-                    pass
-        print("[信息] 已终止子进程并彻底清理临时配置、数据库、帧与演示告警文件")
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -249,6 +249,10 @@ class MaxStepsTest(EngineTestCase):
         tool_message = next(message for message in second_messages if message["role"] == "tool")
         self.assertIn("[truncated]", tool_message["content"])
         self.assertLess(len(tool_message["content"]), 400)
+        # 截断后的 observation 仍须是合法 JSON，保证后续工具消息可被模型与存储解析。
+        parsed_observation = json.loads(tool_message["content"])
+        self.assertTrue(parsed_observation["truncated"])
+        self.assertIn("[truncated]", parsed_observation["note"])
 
 
 class FallbackParsingTest(unittest.TestCase):
@@ -317,8 +321,8 @@ class FallbackParsingTest(unittest.TestCase):
             def __init__(self, body: bytes) -> None:
                 self._body = body
 
-            def read(self) -> bytes:
-                return self._body
+            def read(self, size=-1) -> bytes:
+                return self._body if size < 0 else self._body[:size]
 
             def __enter__(self):
                 return self
@@ -329,7 +333,7 @@ class FallbackParsingTest(unittest.TestCase):
         from unittest.mock import patch
 
         with patch(
-            "agent.llm_client.urllib.request.urlopen",
+            "agent.llm_client._open_url",
             return_value=FakeResponse(json.dumps(payload).encode("utf-8")),
         ):
             response = client.chat([{"role": "user", "content": "读取日志"}])

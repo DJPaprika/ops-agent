@@ -17,7 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import ToolSpec, display_path, kwargs_handler, resolve_allowed_path
+from . import ToolSpec, check_cancelled, display_path, kwargs_handler, resolve_allowed_path
+from .file_access import LOG_TYPES, is_link, open_allowed_binary, open_allowed_text
 
 # 内容检索时跳过的目录名
 SKIP_DIRS = {
@@ -37,15 +38,10 @@ SKIP_DIRS = {
 # 内容检索的单文件大小上限（1 MB）
 MAX_CONTENT_BYTES = 1024 * 1024
 
-# 判定为二进制文件的扩展名
-BINARY_SUFFIXES = {
-    ".exe", ".dll", ".so", ".dylib", ".bin", ".dat", ".db", ".sqlite",
-    ".zip", ".7z", ".rar", ".gz", ".tar", ".bz2", ".xz", ".iso", ".img",
-    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".svgz",
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-    ".pyc", ".pyo", ".class", ".jar", ".woff", ".woff2", ".ttf", ".otf",
-    ".mp3", ".mp4", ".avi", ".mkv", ".mov", ".wav", ".flac",
-}
+MAX_SCAN_BYTES = 32 * 1024 * 1024
+MAX_SCAN_FILES = 2000
+MAX_TAIL_BYTES = 256 * 1024
+MAX_TAIL_LINE = 4096
 
 SNIPPET_LIMIT = 200
 
@@ -62,18 +58,6 @@ def _is_hidden(path: Path) -> bool:
             return False
         return bool(attrs & 0x2)  # FILE_ATTRIBUTE_HIDDEN
     return False
-
-
-def _looks_binary(path: Path) -> bool:
-    """按扩展名与文件头快速判断是否为二进制文件。"""
-    if path.suffix.lower() in BINARY_SUFFIXES:
-        return True
-    try:
-        with path.open("rb") as handle:
-            chunk = handle.read(4096)
-    except OSError:
-        return True
-    return b"\x00" in chunk
 
 
 def _truncate(text: str, limit: int = SNIPPET_LIMIT) -> str:
@@ -119,7 +103,7 @@ def _run_powershell(script: str, timeout: float = 5.0) -> str | None:
 def _collect_windows_metrics(top_n: int) -> dict[str, Any]:
     """通过只读 PowerShell 采集 CPU、内存与 Top 进程；失败时返回空字典。"""
     script = (
-        "$ErrorActionPreference='Stop';"
+        "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
         "$os=Get-CimInstance Win32_OperatingSystem;"
         "$cpu=(Get-CimInstance Win32_Processor | "
         "Measure-Object -Property LoadPercentage -Average).Average;"
@@ -193,7 +177,8 @@ def _read_linux_cpu_times(proc_root: Path) -> tuple[int, int] | None:
         values = [int(item) for item in parts]
     except ValueError:
         return None
-    total = sum(values)
+    # guest / guest_nice 已计入 user / nice。
+    total = sum(values[:8])
     idle = values[3] + (values[4] if len(values) > 4 else 0)
     return total, idle
 
@@ -252,6 +237,7 @@ def _collect_linux_processes(
         return procs
 
     for entry in entries:
+        check_cancelled()
         if not entry.name.isdigit() or not entry.is_dir():
             continue
         pid = int(entry.name)
@@ -437,7 +423,7 @@ def make_search_local_files(allowed_roots: list[Path]):
             bases = []
             for candidate in allowed_roots or []:
                 try:
-                    resolved = Path(candidate).expanduser().resolve()
+                    resolved = resolve_allowed_path(candidate, allowed_roots)
                 except OSError:
                     continue
                 if resolved.is_dir() and resolved not in bases:
@@ -446,112 +432,127 @@ def make_search_local_files(allowed_roots: list[Path]):
                 raise PermissionError("没有可检索的允许根目录")
 
         needle = keyword.lower()
+        if len(needle) > 256:
+            raise ValueError("关键字不能超过 256 个字符")
         matches: list[dict[str, Any]] = []
-        truncated = False
+        visited = scanned = skipped = 0
+
+        def summary(truncated: bool) -> dict[str, Any]:
+            return {"query": keyword, "count": len(matches), "matches": matches,
+                    "truncated": truncated, "skipped": skipped, "scanned_bytes": scanned}
 
         for base in bases:
-            if truncated:
-                break
-            for current, dirnames, filenames in os.walk(base, followlinks=False):
-                current_path = Path(current)
-                dirnames[:] = sorted(
-                    name
-                    for name in dirnames
-                    if name not in SKIP_DIRS and not _is_hidden(current_path / name)
-                )
-                for filename in sorted(filenames):
-                    path = current_path / filename
-                    if _is_hidden(path):
-                        continue
-
-                    if needle in filename.lower():
-                        matches.append(
-                            {
-                                "file": display_path(path, allowed_roots),
-                                "line": None,
-                                "snippet": f"文件名匹配: {filename}",
-                            }
-                        )
-                        if len(matches) >= limit:
-                            truncated = True
-                            break
-
-                    try:
-                        if path.stat().st_size > MAX_CONTENT_BYTES:
-                            continue
-                    except OSError:
-                        continue
-                    if _looks_binary(path):
-                        continue
-                    try:
-                        with path.open("r", encoding="utf-8", errors="ignore") as handle:
-                            for line_no, line in enumerate(handle, start=1):
-                                if needle in line.lower():
-                                    matches.append(
-                                        {
-                                            "file": display_path(path, allowed_roots),
-                                            "line": line_no,
-                                            "snippet": _truncate(line),
-                                        }
-                                    )
+            pending = [base]
+            while pending:
+                current = pending.pop()
+                check_cancelled()
+                if is_link(current):
+                    continue
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        check_cancelled()
+                        visited += 1
+                        if visited > MAX_SCAN_FILES:
+                            return summary(True)
+                        path = Path(entry.path)
+                        try:
+                            if is_link(path) or _is_hidden(path):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in SKIP_DIRS:
+                                    pending.append(path)
+                                continue
+                            if path.suffix.lower() not in LOG_TYPES or not entry.is_file(follow_symlinks=False):
+                                continue
+                            size = entry.stat(follow_symlinks=False).st_size
+                            if size > MAX_CONTENT_BYTES:
+                                skipped += 1
+                                continue
+                            if scanned + size > MAX_SCAN_BYTES:
+                                return summary(True)
+                            with open_allowed_text(path, allowed_roots) as handle:
+                                scanned += size
+                                # 文件在扫描中仍可能增长，避免读取无穷追加流。
+                                content = handle.read(MAX_CONTENT_BYTES + 1)
+                                if "\x00" in content:
+                                    skipped += 1
+                                    continue
+                                name = display_path(path, allowed_roots)
+                                if needle in entry.name.lower():
+                                    matches.append({"file": name, "line": None, "snippet": "文件名匹配"})
                                     if len(matches) >= limit:
-                                        truncated = True
-                                        break
-                    except OSError:
-                        continue
-                    if truncated:
-                        break
-                if truncated:
-                    break
-
-        return {
-            "query": keyword,
-            "count": len(matches),
-            "matches": matches,
-        }
+                                        return summary(True)
+                                for line_no, line in enumerate(content.splitlines(), 1):
+                                    if line_no % 128 == 0:
+                                        check_cancelled()
+                                    if needle in line.lower():
+                                        matches.append({"file": name, "line": line_no, "snippet": _truncate(line)})
+                                        if len(matches) >= limit:
+                                            return summary(True)
+                        except OSError:
+                            skipped += 1
+        return summary(False)
 
     return search_local_files
 
 
+# 正则可能长期占用解释器。用户输入只作为 JSON 数据写入隔离子进程的标准输入。
+_FILTER_PROGRAM = """
+import json, re, sys
+pattern, lines = json.loads(sys.stdin.buffer.read())
+try:
+    regex = re.compile(pattern, re.IGNORECASE)
+except (re.error, OverflowError):
+    sys.exit(2)
+sys.stdout.buffer.write(json.dumps([n for n, line in enumerate(lines) if regex.search(line)]).encode())
+"""
+
+
+def _filter_lines(pattern: str, lines: list[str]) -> list[str]:
+    if not pattern:
+        return lines
+    if len(pattern) > 128:
+        raise ValueError("正则过滤表达式过长")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", _FILTER_PROGRAM],
+            input=json.dumps([pattern, lines], ensure_ascii=False).encode("utf-8"),
+            capture_output=True, timeout=1.5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("正则过滤超时") from exc
+    if result.returncode != 0:
+        raise ValueError("无效的正则表达式")
+    return [lines[i] for i in json.loads(result.stdout)]
+
+
 def make_read_log_tail(allowed_roots: list[Path]):
-    """构造绑定 allowed_roots 的 read_log_tail 工具函数。"""
+    """尾部只读取有限字节；无法精确获知全文件行数时返回 null。"""
 
-    def read_log_tail(
-        file_path: str, lines: int = 50, pattern: str = ""
-    ) -> dict[str, Any]:
-        """读取日志文件末尾若干行，可按正则过滤。"""
+    def read_log_tail(file_path: str, lines: int = 50, pattern: str = "") -> dict[str, Any]:
         resolved = resolve_allowed_path(file_path, allowed_roots)
-        if not resolved.is_file():
-            raise FileNotFoundError(f"日志文件不存在: {file_path}")
-
-        try:
-            wanted = int(lines)
-        except (TypeError, ValueError):
-            wanted = 50
-        wanted = max(1, min(wanted, 500))
-
-        regex: re.Pattern[str] | None = None
-        raw_pattern = str(pattern or "").strip()
-        if raw_pattern:
-            try:
-                regex = re.compile(raw_pattern, re.IGNORECASE)
-            except re.error as exc:
-                raise ValueError(f"无效的正则表达式: {raw_pattern} ({exc})") from exc
-
-        try:
-            with resolved.open("r", encoding="utf-8", errors="ignore") as handle:
-                all_lines = handle.read().splitlines()
-        except OSError as exc:
-            raise OSError(f"读取日志失败: {exc}") from exc
-
-        tail = all_lines[-wanted:]
-        content = [line for line in tail if regex.search(line)] if regex else tail
-
+        wanted = max(1, min(int(lines), 500))
+        check_cancelled()
+        with open_allowed_binary(resolved, allowed_roots) as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - MAX_TAIL_BYTES)
+            handle.seek(start)
+            data = handle.read(MAX_TAIL_BYTES)
+            if b"\x00" in data:
+                raise PermissionError("拒绝读取二进制文件")
+        check_cancelled()
+        raw = data.decode("utf-8-sig", "replace").splitlines()
+        if start and len(raw) > 1:
+            raw = raw[1:]
+        tail = raw[-wanted:]
+        truncated = bool(start or len(raw) > wanted or any(len(s) > MAX_TAIL_LINE for s in tail))
+        content = _filter_lines(str(pattern or "").strip(), [s[:MAX_TAIL_LINE] for s in tail])
         return {
             "file": display_path(resolved, allowed_roots),
-            "total_lines": len(all_lines),
+            "total_lines": None if start else len(raw),
             "returned_lines": len(content),
             "content": content,
+            "truncated": truncated,
         }
 
     return read_log_tail
@@ -566,7 +567,7 @@ def build_local_ops_tool_specs(allowed_roots: list[Path]) -> list[ToolSpec]:
             name="inspect_system_health",
             description=(
                 "只读采集系统健康信息：操作系统与 Python 版本、磁盘占用、"
-                "以及 Windows 下的 CPU 负载、内存占用与 Top N 进程。"
+                "以及 Windows 或 Linux 下的 CPU 负载、内存占用与 Top N 进程。"
             ),
             parameters={
                 "type": "object",

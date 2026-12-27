@@ -2,8 +2,9 @@
 
 功能：
 1. 在本机临时端口启动真实 OpsAgentHTTPServer + 真实只读工具注册表 + 临时 SQLite。
-2. 使用 ReplayLLMClient 回放 2026-12-16 实测 Qwen3.5-9B 的 3 步 ReAct 推理轨迹
-   （工具本身 100% 真实读取 sample_data/endpoint_alerts.jsonl 并生成 Markdown 日报）。
+2. 使用 ReplayLLMClient 回放 2026-12-16 实测 Qwen3.5-9B 的 2 步 ReAct 推理轨迹
+   （工具本身 100% 真实读取 sample_data/endpoint_alerts.jsonl；第二次工具成功后
+   由引擎直接返回真实 Markdown 日报）。
 3. 调用 scripts/cdp_capture.mjs 通过无头 Chrome 录制连续帧并拍摄静态封面 PNG。
 4. 调用本机 ffmpeg 生成横屏高清 MP4（1280×800）与调色板优化 GIF（≤ 5 MB）。
 5. 清理 tmp/ 下的临时帧与临时 SQLite 数据库，绝不触碰 logs/ops_agent.db。
@@ -13,7 +14,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import tempfile
+from contextlib import closing
 import subprocess
 import sys
 import threading
@@ -31,8 +33,6 @@ from web import create_server  # noqa: E402
 
 DEMO_DIR = PROJECT_ROOT / "docs" / "demo"
 TMP_DIR = PROJECT_ROOT / "tmp"
-FRAMES_DIR = TMP_DIR / "demo_frames"
-DEMO_DB = TMP_DIR / "demo_session.db"
 
 MP4_PATH = DEMO_DIR / "ops-agent-demo.mp4"
 GIF_PATH = DEMO_DIR / "ops-agent-demo.gif"
@@ -41,7 +41,7 @@ CDP_SCRIPT = PROJECT_ROOT / "scripts" / "cdp_capture.mjs"
 
 MAX_GIF_BYTES = 5 * 1024 * 1024
 
-# 来自 2026-12-16 本机 Qwen3.5-9B 实测记录（ops_agent.db ID 2）的三段思维链与最终日报
+# 来自 2026-12-16 本机 Qwen3.5-9B 实测记录（ops_agent.db ID 2）的两段思维链
 STEP1_REASONING = (
     "用户要求我分析一个安全告警文件，并生成一份白班值班日报。我需要：\n\n"
     "1. 首先使用 parse_security_alerts 工具解析 sample_data/endpoint_alerts.jsonl 文件\n"
@@ -60,46 +60,7 @@ STEP2_REASONING = (
     "让我使用 generate_incident_report 工具来生成报告。"
 )
 
-STEP3_REASONING = (
-    "已成功解析告警文件并生成白班值班日报。现在我将向用户展示分析结果和生成的报告。"
-)
-
-FINAL_ANSWER_MD = """已完成对 `sample_data/endpoint_alerts.jsonl` 的终端安全告警分析，并生成白班值班日报。
-
-## 📊 告警概览
-
-- **告警总数**：12 条
-- **按级别**：中 5，高 4，低 3
-- **按状态**：已闭环 5，处理中 4，未闭环 3
-- **按类型**：病毒木马查杀 4，违规外联 3，双网卡告警 3，绕过准入认证 2
-- **重点主机**：KM-IV-PC012(2)，KM-V-SRV004(2)，KM-IV-PC031(1)，KM-IV-PC018(1)，KM-V-SRV002(1)
-
-## ⚠️ 违规外联清单（3 条）
-
-| 时间 | 主机 | IP | 级别 | 状态 | 详情 |
-|------|------|-----|------|------|------|
-| 2026-03-02 08:41:12 | KM-IV-PC012 | 10.12.34.12 | 高 | 未闭环 | 终端检测到通过手机热点访问互联网，目标地址 203.0.113.24:443，已触发外联阻断策略但未确认责任人 |
-| 2026-03-02 09:15:37 | KM-IV-PC031 | 10.12.34.31 | 高 | 处理中 | 终端同时连接内网与 4G 上网卡，检测到 DNS 请求发往 114.114.114.114，已通知使用人现场确认 |
-| 2026-03-02 17:26:41 | KM-IV-PC022 | 10.12.34.22 | 中 | 处理中 | 终端安装第三方代理软件绕过网关审计，已卸载代理并核查访问记录 |
-
-## 🔴 未闭环告警（7 条）
-
-1. **KM-IV-PC012** - 违规外联（高）- 手机热点访问互联网，未确认责任人
-2. **KM-IV-PC031** - 违规外联（高）- 内网+4G 上网卡，已通知用户
-3. **KM-V-SRV002** - 双网卡告警（中）- 连接非授权网段 192.168.99.0/24
-4. **KM-IV-PC007** - 绕过准入认证（高）- 修改注册表禁用准入客户端
-5. **KM-IV-PC022** - 违规外联（中）- 安装第三方代理软件
-6. **KM-V-SRV004** - 绕过准入认证（中）- 网卡 MAC 与准入登记信息不一致
-7. **KM-IV-PC058** - 双网卡告警（低）- 扩展坞网卡与外置无线网卡同时在线
-
-## 💡 处置建议
-
-1. **违规外联类**：优先断网隔离，保留现场证据后再恢复，确认责任人
-2. **未闭环告警**：逐条确认责任人，当班内完成初步定位
-3. **病毒木马类**：确认查杀结果，必要时执行全盘扫描
-4. **交班前**：复核所有处理中告警进展，未完成须在交班说明中标注
-
-已生成完整的 Markdown 值班日报，可直接用于交班汇报。"""
+FAILURE_ANSWER = "未能生成值班报告：工具返回结果异常，请检查告警文件后重试。"
 
 
 class ReplayLLMClient:
@@ -132,14 +93,20 @@ class ReplayLLMClient:
 
         if stage == 1:
             time.sleep(1.35)
-            last_raw = tool_messages[-1].get("content") or "{}"
+            raw_obs = tool_messages[-1].get("content") or "{}"
             try:
-                parsed_obs = json.loads(last_raw)
+                parsed_obs = json.loads(raw_obs)
             except (TypeError, ValueError):
-                parsed_obs = {}
-            summary_data = parsed_obs.get("result") if isinstance(parsed_obs, dict) else {}
-            if not isinstance(summary_data, dict):
-                summary_data = {}
+                parsed_obs = None
+            result = parsed_obs.get("result") if isinstance(parsed_obs, dict) else None
+            result_id = result.get("result_id") if isinstance(result, dict) else None
+            if (
+                not isinstance(parsed_obs, dict)
+                or parsed_obs.get("ok") is not True
+                or not isinstance(result_id, str)
+                or not result_id.strip()
+            ):
+                return LLMResponse(content=FAILURE_ANSWER, reasoning="", tool_calls=[])
             return LLMResponse(
                 content="",
                 reasoning=STEP2_REASONING,
@@ -149,29 +116,14 @@ class ReplayLLMClient:
                         name="generate_incident_report",
                         arguments={
                             "title": "白班值班安全告警日报",
-                            "summary_data": summary_data,
+                            "result_id": result_id.strip(),
                         },
                     )
                 ],
             )
 
-        time.sleep(1.45)
-        return LLMResponse(
-            content=FINAL_ANSWER_MD,
-            reasoning=STEP3_REASONING,
-            tool_calls=[],
-        )
-
-
-def remove_sqlite_files(db_path: Path) -> None:
-    """安全删除 SQLite 主文件及 WAL 伴生文件。"""
-    for suffix in ("", "-wal", "-shm"):
-        target = Path(f"{db_path}{suffix}")
-        if target.exists():
-            try:
-                target.unlink()
-            except OSError:
-                pass
+        # 第二次工具成功时引擎会直接返回真实报告；走到这里说明工具结果异常。
+        return LLMResponse(content=FAILURE_ANSWER, reasoning="", tool_calls=[])
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -270,14 +222,16 @@ def main() -> int:
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     DEMO_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 清理历史残留临时文件
-    if FRAMES_DIR.exists():
-        shutil.rmtree(FRAMES_DIR, ignore_errors=True)
-    FRAMES_DIR.mkdir(parents=True, exist_ok=True)
-    remove_sqlite_files(DEMO_DB)
+    with tempfile.TemporaryDirectory(dir=TMP_DIR, prefix="sample-demo-") as work:
+        root = Path(work)
+        frames = root / "frames"
+        frames.mkdir()
+        with closing(SessionStore(root / "demo.db")) as store:
+            return record(store, frames)
 
-    store = SessionStore(DEMO_DB)
-    allowed_roots = [PROJECT_ROOT / "sample_data", PROJECT_ROOT / "logs"]
+
+def record(store: SessionStore, frames: Path) -> int:
+    allowed_roots = [PROJECT_ROOT / "sample_data"]
     registry = build_default_registry(allowed_roots)
     llm = ReplayLLMClient()
     engine = AgentEngine(
@@ -310,7 +264,7 @@ def main() -> int:
                 "--url",
                 url,
                 "--out-dir",
-                str(FRAMES_DIR),
+                str(frames),
                 "--preview",
                 str(PREVIEW_PATH),
             ],
@@ -318,7 +272,7 @@ def main() -> int:
         )
         print(f"[CDP 完成] {proc.stdout.strip()}")
 
-        concat_path = FRAMES_DIR / "frames.ffconcat"
+        concat_path = frames / "frames.ffconcat"
         if not concat_path.is_file():
             raise FileNotFoundError(f"未生成帧清单：{concat_path}")
 
@@ -332,11 +286,7 @@ def main() -> int:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
-        store.close()
-        remove_sqlite_files(DEMO_DB)
-        if FRAMES_DIR.exists():
-            shutil.rmtree(FRAMES_DIR, ignore_errors=True)
-        print("[信息] 已关闭临时服务并清理 tmp/ 临时帧与临时数据库")
+        server.drain()
 
 
 if __name__ == "__main__":

@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 
-from . import ToolSpec, display_path, kwargs_handler, resolve_allowed_path
+from . import ToolSpec, check_cancelled, display_path, kwargs_handler, open_allowed_text, resolve_allowed_path
+
+MAX_SCAN_BYTES = 32 * 1024 * 1024
+MAX_LINE_CHARS = 256 * 1024
+MAX_GROUPS = 4096
+SAMPLE_LIMIT = 5
 
 # 视为“已闭环”的状态取值（大小写不敏感）
 CLOSED_STATUSES = {"已闭环", "已修复", "closed", "resolved"}
@@ -35,11 +41,14 @@ FIELD_ALIASES = {
 }
 
 
+_KNOWN_FIELDS = {alias for aliases in FIELD_ALIASES.values() for alias in aliases}
+_GROUP_FIELDS = ("alert_type", "severity", "status", "host")
+
+
 def _pick(record: dict[str, Any], field: str, default: str = "") -> str:
     """从记录中按别名提取字段值，返回去空白后的字符串。"""
-    lowered = {str(k).strip().lower(): v for k, v in record.items() if k is not None}
     for alias in FIELD_ALIASES.get(field, (field,)):
-        value = lowered.get(alias.lower())
+        value = record.get(alias.lower())
         if value is not None and str(value).strip() != "":
             return str(value).strip()
     return default
@@ -78,39 +87,63 @@ def _normalize_alert(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """逐行解析 JSONL，跳过空行与无法解析的行。"""
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-        for line in handle:
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                item = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                records.append(item)
-    return records
+def validated_alert(row: dict) -> dict[str, str] | None:
+    """文件和接入批次共用校验规则，避免写入成功后整份日报无法解析。"""
+    data = {}
+    for key, value in row.items():
+        name = str(key).strip().lower()
+        if name not in _KNOWN_FIELDS or value is None:
+            continue
+        if type(value) not in (str, int, float) or (isinstance(value, float) and not math.isfinite(value)):
+            return None
+        text = str(value).strip()
+        if "\ufffd" in text or name in data:
+            return None
+        if text:
+            data[name] = text
+    if not data.keys() - set(FIELD_ALIASES["timestamp"]):
+        return None
+    alert = _normalize_alert(data)
+    if any(len(alert[key]) > 256 for key in _GROUP_FIELDS):
+        return None
+    try:
+        for value in alert.values():
+            value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return alert
 
 
-def _read_csv(path: Path) -> list[dict[str, Any]]:
-    """用 csv.DictReader 解析 CSV，兼容 UTF-8 与 UTF-8-SIG。"""
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
-        reader = csv.DictReader(handle)
+def _lines(handle: TextIO) -> Iterator[str]:
+    scanned = 0
+    while True:
+        check_cancelled()
+        line = handle.readline(MAX_LINE_CHARS + 1)
+        if not line:
+            break
+        if "\x00" in line:
+            raise ValueError("拒绝读取二进制文件")
+        scanned += len(line.encode("utf-8"))
+        if scanned > MAX_SCAN_BYTES or len(line) > MAX_LINE_CHARS:
+            raise ValueError("文件或单行超过分析上限，请按时间分片后重试")
+        yield line
+
+
+def _rows(handle: TextIO, suffix: str) -> Iterator[dict | None]:
+    lines = _lines(handle)
+    if suffix == ".csv":
+        reader = csv.DictReader(lines, strict=True)
         for row in reader:
-            if not row:
-                continue
-            cleaned = {
-                str(k).strip(): v
-                for k, v in row.items()
-                if k is not None and str(k).strip() != ""
-            }
-            if any(str(v).strip() for v in cleaned.values() if v is not None):
-                records.append(cleaned)
-    return records
+            yield row if None not in row and None not in row.values() else None
+        return
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except (ValueError, RecursionError):
+            item = None
+        yield item if isinstance(item, dict) else None
 
 
 def _is_outbound_violation(alert: dict[str, Any]) -> bool:
@@ -127,115 +160,126 @@ def _is_open(alert: dict[str, Any]) -> bool:
     return status.lower() not in CLOSED_STATUSES
 
 
-def _summarize(alerts: list[dict[str, Any]]) -> dict[str, Any]:
-    """统计告警的类型/级别/状态分布、Top 主机、违规外联与未闭环清单。"""
-    by_type = Counter(alert["alert_type"] for alert in alerts)
-    by_severity = Counter(alert["severity"] for alert in alerts)
-    by_status = Counter(alert["status"] for alert in alerts)
-    host_counter = Counter(alert["host"] for alert in alerts)
-
-    top_hosts = [
-        {"host": host, "count": count}
-        for host, count in host_counter.most_common(5)
-    ]
+def _summarize(rows: Iterator[dict | None]) -> dict[str, Any]:
+    counters: dict[str, Counter] = {key: Counter() for key in _GROUP_FIELDS}
+    open_samples: list = []
+    outbound_samples: list = []
+    valid = invalid = opened = outbound = 0
+    clipped = False
+    for row in rows:
+        check_cancelled()
+        alert = validated_alert(row) if row else None
+        if alert is None:
+            invalid += 1
+            continue
+        for key, counter in counters.items():
+            label = alert[key]
+            if label not in counter and len(counter) >= MAX_GROUPS:
+                raise ValueError("分组种类过多，请缩小统计范围")
+            counter[label] += 1
+        valid += 1
+        # 判定必须在裁剪展示值之前完成，避免遗漏长详情末尾的证据。
+        is_open, is_outbound = _is_open(alert), _is_outbound_violation(alert)
+        if is_open or is_outbound:
+            clipped |= any(len(value) > 160 for value in alert.values())
+            sample = {k: v[:160] for k, v in alert.items()}
+            if is_open:
+                opened += 1
+                if len(open_samples) < SAMPLE_LIMIT:
+                    open_samples.append(sample)
+            if is_outbound:
+                outbound += 1
+                if len(outbound_samples) < SAMPLE_LIMIT:
+                    outbound_samples.append(sample)
     return {
-        "total_alerts": len(alerts),
-        "by_type": dict(by_type.most_common()),
-        "by_severity": dict(by_severity.most_common()),
-        "by_status": dict(by_status.most_common()),
-        "top_hosts": top_hosts,
-        "outbound_violations": [a for a in alerts if _is_outbound_violation(a)],
-        "open_alerts": [a for a in alerts if _is_open(a)],
+        "total_alerts": valid, "valid_count": valid, "invalid_count": invalid,
+        "skipped_count": invalid, "open_count": opened, "outbound_count": outbound,
+        "complete": invalid == 0,
+        "truncated": clipped or max(opened, outbound) > SAMPLE_LIMIT,
+        "by_type": dict(counters["alert_type"].most_common()),
+        "by_severity": dict(counters["severity"].most_common()),
+        "by_status": dict(counters["status"].most_common()),
+        "top_hosts": [{"host": host, "count": count} for host, count in counters["host"].most_common(5)],
+        "outbound_violations": outbound_samples, "open_alerts": open_samples,
     }
 
 
 def make_parse_security_alerts(allowed_roots: list[Path]):
-    """构造绑定 allowed_roots 的 parse_security_alerts 工具函数。"""
-
     def parse_security_alerts(file_path: str) -> dict[str, Any]:
-        """解析 JSONL/CSV 安全告警文件并输出结构化统计。"""
-        resolved = resolve_allowed_path(file_path, allowed_roots)
-        if not resolved.is_file():
-            raise FileNotFoundError(f"告警文件不存在: {file_path}")
-
-        suffix = resolved.suffix.lower()
-        if suffix == ".jsonl":
-            records = _read_jsonl(resolved)
-        elif suffix == ".csv":
-            records = _read_csv(resolved)
-        elif suffix in {".json", ".ndjson"}:
-            records = _read_jsonl(resolved)
-        else:
-            raise ValueError(
-                f"不支持的文件类型: {suffix or '(无扩展名)'}, 仅支持 .jsonl 与 .csv"
-            )
-
-        alerts = [_normalize_alert(record) for record in records]
-        summary: dict[str, Any] = {
-            "file": display_path(resolved, allowed_roots),
-        }
-        summary.update(_summarize(alerts))
-        return summary
+        path = resolve_allowed_path(file_path, allowed_roots)
+        suffix = path.suffix.lower()
+        if suffix not in {".jsonl", ".ndjson", ".csv"}:
+            raise ValueError("仅支持 .jsonl、.ndjson 或 .csv")
+        with open_allowed_text(path, allowed_roots, newline="") as handle:
+            try:
+                summary = _summarize(_rows(handle, suffix))
+            except csv.Error as exc:
+                raise ValueError("CSV 结构异常，统计已中止") from exc
+        return {"file": display_path(path, allowed_roots), **summary}
 
     return parse_security_alerts
 
 
 def _coerce_summary_data(summary_data: Any) -> dict[str, Any]:
-    """把模型可能传入的字符串化 JSON 统一成字典。"""
-    if isinstance(summary_data, dict):
-        return summary_data
     if isinstance(summary_data, str):
-        text = summary_data.strip()
-        if not text:
-            return {}
         try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            return {"原始内容": text, "解析提示": f"JSON 解析失败: {exc}"}
-        if isinstance(parsed, dict):
-            return parsed
-        return {"原始内容": parsed}
-    if summary_data is None:
-        return {}
-    return {"原始内容": summary_data}
+            summary_data = json.loads(summary_data)
+        except (ValueError, RecursionError):
+            raise ValueError("统计结果不是完整 JSON") from None
+    if isinstance(summary_data, dict) and "ok" in summary_data:
+        if summary_data.get("ok") is not True or summary_data.get("truncated"):
+            raise ValueError("工具结果失败或传输不完整，请重新解析")
+        summary_data = summary_data.get("result")
+    if not isinstance(summary_data, dict):
+        raise ValueError("统计结果结构无效")
+    return summary_data
 
 
-def _render_value(value: Any, indent: str = "") -> list[str]:
-    """把嵌套结构渲染成 Markdown 列表行。"""
-    lines: list[str] = []
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(item, (dict, list)) and item:
-                lines.append(f"{indent}- **{key}**:")
-                lines.extend(_render_value(item, indent + "  "))
-            else:
-                lines.append(f"{indent}- **{key}**: {_render_scalar(item)}")
-    elif isinstance(value, list):
-        for item in value:
-            if isinstance(item, dict):
-                pairs = "，".join(f"{k}: {_render_scalar(v)}" for k, v in item.items())
-                lines.append(f"{indent}- {pairs}")
-            elif isinstance(item, list):
-                lines.append(f"{indent}- {_render_scalar(item)}")
-            else:
-                lines.append(f"{indent}- {_render_scalar(item)}")
-    else:
-        lines.append(f"{indent}- {_render_scalar(value)}")
-    return lines
+def _count(data: dict, key: str, samples: str) -> int | None:
+    """只有完整且相互一致的证据才允许输出确定性结论。"""
+    total, count = data.get("total_alerts"), data.get(key)
+    rows = data.get(samples)
+    if (data.get("complete") is not True or data.get("invalid_count") != 0
+            or any(type(data.get(k)) is not int for k in ("valid_count", "invalid_count", "skipped_count"))
+            or data.get("skipped_count") != 0 or type(total) is not int or total < 0
+            or data.get("valid_count") != total or type(count) is not int or not 0 <= count <= total
+            or not isinstance(rows, list) or len(rows) != min(count, SAMPLE_LIMIT)
+            or any(not isinstance(row, dict) or not row for row in rows)):
+        return None
+    if data.get("truncated") and not (data.get("open_alerts") or data.get("outbound_violations")):
+        return None
+    for field in ("by_status", "by_type", "by_severity"):
+        dist = data.get(field)
+        if (not isinstance(dist, dict) or any(type(v) is not int or v < 0 for v in dist.values())
+                or sum(dist.values()) != total):
+            return None
+    if key == "open_count":
+        actual = sum(v for k, v in data["by_status"].items() if str(k).lower() not in CLOSED_STATUSES)
+        if actual != count:
+            return None
+    elif count < sum(v for k, v in data["by_type"].items() if _is_outbound_violation({"alert_type": k})):
+        return None
+    return count
+
+
+# 告警字段是原始数据。防止换行伪造报告章节，或在网页和外部 Markdown 中生成链接。
+_MARKDOWN = str.maketrans("|[]`*<>", "｜［］｀＊＜＞")
 
 
 def _render_scalar(value: Any) -> str:
-    """把标量渲染为单行文本。"""
     if value is None:
         return "无"
-    if isinstance(value, bool):
-        return "是" if value else "否"
-    if isinstance(value, (dict, list)):
-        if not value:
-            return "无"
-        return json.dumps(value, ensure_ascii=False)
-    text = str(value).strip()
-    return text if text else "无"
+    text = "".join(char if char.isprintable() else " " for char in str(value)).strip()
+    return text.translate(_MARKDOWN) or "无"
+
+
+def _sample_table(samples: list) -> list[str]:
+    columns = ("timestamp", "host", "ip", "alert_type", "severity", "status", "detail")
+    lines = ["", "| 时间 | 主机 | IP | 告警类型 | 级别 | 状态 | 详情 |", "|" + "---|" * len(columns)]
+    for sample in samples[:SAMPLE_LIMIT]:
+        if isinstance(sample, dict):
+            lines.append("| " + " | ".join(_render_scalar(sample.get(k)) for k in columns) + " |")
+    return lines if len(lines) > 3 else []
 
 
 def generate_incident_report(
@@ -250,94 +294,64 @@ def generate_incident_report(
     data = _coerce_summary_data(summary_data)
 
     lines: list[str] = [
-        f"# {safe_title}",
+        f"# {_render_scalar(safe_title)}",
         "",
-        f"- **班组**: {safe_shift}",
+        f"- **班组**: {_render_scalar(safe_shift)}",
         f"- **生成时间**: {generated_at.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        "## 一、概况",
+        "## 一、告警概览",
         "",
     ]
 
     highlights: list[str] = []
     total = data.get("total_alerts")
-    if isinstance(total, (int, float)):
+    if type(total) is int and total >= 0:
         highlights.append(f"告警总数：{int(total)} 条")
     for key, label in (("by_severity", "按级别"), ("by_status", "按状态"), ("by_type", "按类型")):
         section = data.get(key)
         if isinstance(section, dict) and section:
-            detail = "，".join(f"{k} {v}" for k, v in section.items())
+            detail = "，".join(f"{_render_scalar(k)} {_render_scalar(v)}" for k, v in list(section.items())[:20])
+            if len(section) > 20:
+                detail += "（仅展示前 20 项）"
             highlights.append(f"{label}：{detail}")
     top_hosts = data.get("top_hosts")
     if isinstance(top_hosts, list) and top_hosts:
         hosts = "，".join(
-            f"{item.get('host', '未知')}({item.get('count', 0)})"
+            f"{_render_scalar(item.get('host'))}({_render_scalar(item.get('count'))})"
             if isinstance(item, dict)
-            else str(item)
-            for item in top_hosts
+            else _render_scalar(item)
+            for item in top_hosts[:5]
         )
         highlights.append(f"重点主机：{hosts}")
-    for key, label in (
-        ("outbound_violations", "违规外联"),
-        ("open_alerts", "未闭环告警"),
+    opened = _count(data, "open_count", "open_alerts")
+    outbound = _count(data, "outbound_count", "outbound_violations")
+    for label, value in (("违规外联", outbound), ("未闭环告警", opened)):
+        highlights.append(f"{label}：{value} 条" if value is not None else f"{label}：数据不足，无法判断")
+    lines.extend(f"- {item}" for item in highlights)
+    lines.extend(["", "## 二、统计范围", ""])
+    if data.get("file"):
+        lines.append(f"- 数据来源：{_render_scalar(data['file'])}")
+    if data.get("invalid_count"):
+        lines.append(f"- 有 {_render_scalar(data['invalid_count'])} 条无效记录，以上仅统计已解析记录。")
+    if data.get("truncated"):
+        lines.append(f"- 明细为截取样本，每类最多展示 {SAMPLE_LIMIT} 条，数量来自全量统计。")
+    if not data.get("complete"):
+        lines.append("- 统计完整性未确认，请核验原始文件。")
+    for title, field, count, empty in (
+        ("三、违规外联清单", "outbound_violations", outbound, "本时段未发现违规外联"),
+        ("四、未闭环告警与处置建议", "open_alerts", opened, "本时段告警均已闭环"),
     ):
-        section = data.get(key)
-        if isinstance(section, list):
-            highlights.append(f"{label}：{len(section)} 条")
-
-    if highlights:
-        lines.extend(f"- {item}" for item in highlights)
-    else:
-        lines.append("- 暂无统计数据")
-    lines.append("")
-
-    lines.extend(["## 二、明细统计", ""])
-    remaining = {
-        key: value
-        for key, value in data.items()
-        if key
-        not in {
-            "total_alerts",
-            "by_severity",
-            "by_status",
-            "by_type",
-            "top_hosts",
-            "outbound_violations",
-            "open_alerts",
-        }
-    }
-    if remaining:
-        lines.extend(_render_value(remaining))
-    else:
-        lines.append("- 无附加统计项")
-    lines.append("")
-
-    lines.extend(["## 三、违规外联清单", ""])
-    outbound = data.get("outbound_violations")
-    if isinstance(outbound, list) and outbound:
-        lines.extend(_render_value(outbound))
-    else:
-        lines.append("- 本时段未发现违规外联")
-    lines.append("")
-
-    lines.extend(["## 四、未闭环告警与处置建议", ""])
-    open_alerts = data.get("open_alerts")
-    if isinstance(open_alerts, list) and open_alerts:
-        lines.extend(_render_value(open_alerts))
-        lines.extend(
-            [
-                "",
-                "**处置建议**：",
-                "",
-                "1. 对未闭环告警逐条确认责任人，并在当班内完成初步定位。",
-                "2. 违规外联类告警优先断网隔离，保留现场证据后再恢复。",
-                "3. 病毒木马类告警确认查杀结果，必要时执行全盘扫描。",
-                "4. 交班前复核所有处理中告警的进展，未完成的须在交班说明中标注。",
-            ]
-        )
-    else:
-        lines.append("- 本时段告警均已闭环")
-    lines.append("")
+        lines.extend(["", f"## {title}", ""])
+        if count is None:
+            lines.append("- 数据不完整或存在冲突，无法判断，请核查告警来源。")
+        elif total == 0:
+            lines.append("- 本次输入没有有效告警记录。")
+        elif count == 0:
+            lines.append(f"- {empty}")
+        if isinstance(data.get(field), list) and data[field]:
+            lines.extend(_sample_table(data[field]))
+    if opened:
+        lines.extend(["", "请逐条确认处置责任人、证据和进展，交班前复核未完成项。"])
 
     return {
         "markdown": "\n".join(lines).strip() + "\n",
@@ -352,7 +366,7 @@ def build_security_tool_specs(allowed_roots: list[Path]) -> list[ToolSpec]:
         ToolSpec(
             name="parse_security_alerts",
             description=(
-                "解析安全告警文件（.jsonl 或 .csv），输出告警总数、按类型/级别/状态分布、"
+                "解析 .jsonl、.ndjson、.csv 告警，返回本轮 result_id 和完整计数、按类型/级别/状态分布、"
                 "Top5 主机、违规外联清单与未闭环告警清单。"
             ),
             parameters={
@@ -360,7 +374,7 @@ def build_security_tool_specs(allowed_roots: list[Path]) -> list[ToolSpec]:
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "告警文件路径，需位于允许访问的根目录内，支持 .jsonl 与 .csv。",
+                        "description": "告警文件路径，需位于允许访问的根目录内，支持 .jsonl、.ndjson 与 .csv。",
                     }
                 },
                 "required": ["file_path"],
@@ -378,16 +392,16 @@ def build_security_tool_specs(allowed_roots: list[Path]) -> list[ToolSpec]:
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "报告标题。"},
-                    "summary_data": {
-                        "type": "object",
-                        "description": "统计结果字典（也可传入 JSON 字符串）。",
+                    "result_id": {
+                        "type": "string",
+                        "description": "本轮 parse_security_alerts 返回的 result_id，不要重写统计数据。",
                     },
                     "shift": {
                         "type": "string",
                         "description": "值班班次，如 白班 / 夜班，默认 白班。",
                     },
                 },
-                "required": ["title", "summary_data"],
+                "required": ["title", "result_id"],
                 "additionalProperties": False,
             },
             handler=kwargs_handler(generate_incident_report),

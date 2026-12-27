@@ -12,7 +12,9 @@ timeout_seconds = 120.0
 [agent]
 max_steps = 6
 max_obs_chars = 4000
-allowed_roots = ["sample_data", "logs"]
+turn_timeout = 240
+# 只开放业务日志目录，会话库必须在白名单外
+allowed_roots = ["sample_data", "logs/ingested"]
 
 [ingest]
 # 建议通过环境变量 OPS_AGENT_INGEST_TOKEN 注入鉴权 Token，不要在此硬编码真实密钥
@@ -21,8 +23,14 @@ token = ""
 target_dir = "logs/ingested"
 max_body_bytes = 2097152
 max_batch_size = 500
+# 同一接入令牌共享一分钟滑动窗口
+per_minute = 60
+bytes_per_minute = 33554432
 
 [server]
 host = "127.0.0.1"
 port = 8090
 db_path = "logs/ops_agent.db"
+max_connections = 32
+max_chats = 2
+io_timeout = 10

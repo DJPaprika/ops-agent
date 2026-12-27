@@ -5,6 +5,11 @@
   const state = {
     sessionId: null,
     streaming: false,
+    loading: false,
+    version: 0,
+    listVersion: 0,
+    healthVersion: 0,
+    configVersion: 0,
     tools: [],
     abortController: null,
     llmProvider: "local",
@@ -12,6 +17,10 @@
   };
 
   const el = {
+    login: document.getElementById("admin-modal"),
+    loginForm: document.getElementById("admin-form"),
+    adminToken: document.getElementById("admin-token"),
+    loginError: document.getElementById("admin-error"),
     stream: document.getElementById("message-stream"),
     composer: document.getElementById("composer"),
     input: document.getElementById("message-input"),
@@ -81,8 +90,24 @@
     }, 4000);
   }
 
+  // 管理令牌不写入浏览器存储，也不允许跟随重定向。
+  let adminToken = "";
+  async function apiFetch(path, options = {}) {
+    if (!path.startsWith("/api/")) throw new Error("仅允许本站 API");
+    const headers = new Headers(options.headers);
+    const token = adminToken;
+    if (token) headers.set("Authorization", "Bearer " + token);
+    const response = await fetch(path, { ...options, headers, redirect: "error", mode: "same-origin" });
+    if (response.status === 401 && token === adminToken) {
+      adminToken = "";
+      el.login.hidden = false;
+      el.adminToken.focus();
+    }
+    return response;
+  }
+
   async function requestJSON(url, options) {
-    const response = await fetch(url, options);
+    const response = await apiFetch(url, options);
     const text = await response.text();
     let data = null;
     if (text) {
@@ -114,7 +139,8 @@
     out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    // 有界匹配，避免一长串不配对的左括号拖慢主线程。
+    out = out.replace(/\[([^\[\]<>]{1,256})\]\((https?:\/\/[^\s)<>]{1,2048})\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
     return out;
   }
 
@@ -145,7 +171,7 @@
   }
 
   function renderMarkdown(source) {
-    const lines = String(source == null ? "" : source).replace(/\r\n/g, "\n").split("\n");
+    const lines = String(source == null ? "" : source).replace(/\r\n?|\u2028|\u2029/g, "\n").split("\n");
     const html = [];
     let i = 0;
 
@@ -253,6 +279,7 @@
         paragraph.push(lines[i]);
         i += 1;
       }
+      if (!paragraph.length) paragraph.push(lines[i++]);
       html.push("<p>" + renderInline(paragraph.join(" ")) + "</p>");
     }
 
@@ -324,7 +351,7 @@
   }
 
   function ensureToolCard(ctx, event) {
-    const key = event.id || event.name + ":" + event.step;
+    const key = String(event.step) + ":" + (event.id || event.name);
     if (ctx.tools.has(key)) {
       return ctx.tools.get(key);
     }
@@ -398,9 +425,9 @@
 
     const obsPre = document.createElement("pre");
     let text = renderArguments(result);
-    if (text.length > 4000) {
-      text = text.slice(0, 4000) + "\n… [truncated]";
-    }
+    // 新回合的 JSON 已由服务端按预算裁剪，避免在前端把结果再次切断。
+    if (text.length > 4000) text = JSON.stringify(result);
+    if (text.length > 32768) text = JSON.stringify({ truncated: true, note: "旧记录过大，已省略预览" });
     obsPre.textContent = text;
     entry.body.appendChild(obsPre);
     scrollToBottom(false);
@@ -422,8 +449,10 @@
   }
 
   async function loadSessions() {
+    const version = ++state.listVersion;
     try {
       const data = await requestJSON("/api/sessions");
+      if (version !== state.listVersion) return;
       renderSessions((data && data.sessions) || []);
     } catch (err) {
       showToast("会话列表加载失败：" + err.message, true);
@@ -486,108 +515,96 @@
     }
   }
 
-  async function openSession(sessionId) {
+  function leaveView() {
+    state.version += 1;
+    if (state.abortController) state.abortController.abort();
+    state.abortController = null;
+    state.loading = false;
+    setStreaming(false);
+    return state.version;
+  }
+
+  function drawHistory(session) {
+    const groups = new Map();
+    (session.tool_runs || []).forEach(function (run) {
+      if (!groups.has(run.turn_id)) groups.set(run.turn_id, []);
+      groups.get(run.turn_id).push(run);
+    });
+    function drawTools(ctx, runs) {
+      for (const run of runs) {
+        updateToolCard(ctx, { ...run, name: run.tool_name });
+      }
+    }
+    (session.messages || []).forEach(function (message) {
+      if (message.role === "user") {
+        appendUserMessage(message.content);
+        if (message.turn_status && message.turn_status !== "completed") {
+          const ctx = appendAssistantMessage();
+          drawTools(ctx, groups.get(message.turn_id) || []);
+          groups.delete(message.turn_id);
+          const status = { running: "分析中，稍后重新打开查看结果", failed: "本轮分析未完成", cancelled: "本轮已取消" };
+          finishAssistantMessage(ctx, status[message.turn_status] || "未完成");
+        }
+      } else if (message.role === "assistant") {
+        const ctx = appendAssistantMessage();
+        if (message.reasoning) ensureThoughtBlock(ctx).body.textContent = message.reasoning;
+        if (message.turn_id) {
+          drawTools(ctx, groups.get(message.turn_id) || []);
+          groups.delete(message.turn_id);
+        }
+        finishAssistantMessage(ctx, message.content);
+      }
+    });
+    if (groups.size) {
+      const legacy = appendAssistantMessage();
+      groups.forEach(function (runs) { drawTools(legacy, runs); });
+      finishAssistantMessage(legacy, "历史工具记录（未关联回合）");
+    }
+  }
+
+  async function openSession(sessionId, before = null) {
+    if (before && (state.streaming || state.loading || sessionId !== state.sessionId)) return;
+    const version = leaveView();
+    state.loading = true;
+    el.sendButton.disabled = true;
     try {
-      const session = await requestJSON("/api/sessions/" + encodeURIComponent(sessionId));
+      const suffix = before ? "?before=" + encodeURIComponent(before) : "";
+      const session = await requestJSON("/api/sessions/" + encodeURIComponent(sessionId) + suffix);
+      if (version !== state.version) return;
+      const height = el.stream.scrollHeight;
+      const top = el.stream.scrollTop;
+      const previous = before ? Array.from(el.stream.children).filter(node => !node.hasAttribute("data-older")) : [];
       state.sessionId = session.id;
       el.chatTitle.textContent = session.title || "新会话";
       el.chatSubtitle.textContent = "创建于 " + formatTime(session.created_at);
-      el.stream.innerHTML = "";
-
-      (session.messages || []).forEach(function (message) {
-        if (message.role === "user") {
-          appendUserMessage(message.content);
-        } else if (message.role === "assistant") {
-          const ctx = appendAssistantMessage();
-          if (message.reasoning) {
-            const thought = ensureThoughtBlock(ctx, null);
-            thought.text = message.reasoning;
-            thought.body.textContent = message.reasoning;
-          }
-          finishAssistantMessage(ctx, message.content);
-        }
-      });
-
-      (session.tool_runs || []).forEach(function (run) {
-        // 后端可能返回已解析的 result/arguments，也可能返回 *_json 文本，两种都兼容
-        let result = run.result !== undefined ? run.result : run.result_json;
-        if (typeof result === "string") {
-          try {
-            result = JSON.parse(result);
-          } catch (err) {
-            result = { ok: true, result: result };
-          }
-        }
-        const holder = document.createElement("section");
-        holder.className = "tool-card";
-        const header = document.createElement("header");
-        header.className = "tool-card-header";
-        const name = document.createElement("span");
-        name.className = "tool-name";
-        name.textContent = run.tool_name;
-        const step = document.createElement("span");
-        step.className = "tool-step";
-        step.textContent = "step " + run.step;
-        const duration = document.createElement("span");
-        duration.className = "duration";
-        duration.textContent = run.duration_ms + " ms";
-        const pill = document.createElement("span");
-        pill.className = "status-pill " + (result && result.ok !== false ? "ok" : "error");
-        pill.textContent = result && result.ok !== false ? "ok" : "error";
-        header.appendChild(name);
-        header.appendChild(step);
-        header.appendChild(duration);
-        header.appendChild(pill);
-        holder.appendChild(header);
-
-        const body = document.createElement("div");
-        body.className = "tool-card-body";
-        const argsLabel = document.createElement("div");
-        argsLabel.className = "tool-block-label";
-        argsLabel.textContent = "Arguments";
-        const argsPre = document.createElement("pre");
-        const rawArgs = run.arguments !== undefined ? run.arguments : run.arguments_json;
-        let argsText = renderArguments(rawArgs);
-        if (typeof rawArgs === "string") {
-          try {
-            argsText = JSON.stringify(JSON.parse(rawArgs), null, 2);
-          } catch (err) {
-            /* 保留原始文本 */
-          }
-        }
-        argsPre.textContent = argsText;
-        const obsLabel = document.createElement("div");
-        obsLabel.className = "tool-block-label";
-        obsLabel.textContent = "Observation";
-        const obsPre = document.createElement("pre");
-        let obsText = renderArguments(result);
-        if (obsText.length > 4000) {
-          obsText = obsText.slice(0, 4000) + "\n… [truncated]";
-        }
-        obsPre.textContent = obsText;
-        body.appendChild(argsLabel);
-        body.appendChild(argsPre);
-        body.appendChild(obsLabel);
-        body.appendChild(obsPre);
-        holder.appendChild(body);
-        el.stream.appendChild(holder);
-      });
-
-      if (!(session.messages || []).length && !(session.tool_runs || []).length) {
-        const hint = document.createElement("p");
-        hint.className = "empty-hint";
-        hint.textContent = "该会话暂无消息，发送一条指令开始分析。";
-        el.stream.appendChild(hint);
+      el.stream.replaceChildren();
+      if (session.has_more && session.before) {
+        const older = document.createElement("button");
+        older.type = "button";
+        older.className = "secondary-button";
+        older.dataset.older = "";
+        older.textContent = "加载更早的消息";
+        older.onclick = () => openSession(session.id, session.before);
+        el.stream.appendChild(older);
       }
-
-      await loadSessions();
-      scrollToBottom(true);
+      drawHistory(session);
+      el.stream.append(...previous);
+      if (!el.stream.children.length) el.stream.textContent = "该会话暂无消息";
+      if (before) el.stream.scrollTop = top + el.stream.scrollHeight - height;
+      else scrollToBottom(true);
+      loadSessions();
     } catch (err) {
-      showToast("会话加载失败：" + err.message, true);
+      if (version === state.version) showToast("会话加载失败：" + err.message, true);
+    } finally {
+      if (version === state.version) {
+        state.loading = false;
+        el.sendButton.disabled = false;
+      }
     }
   }
 
   function startNewSession() {
+    leaveView();
     state.sessionId = null;
     el.chatTitle.textContent = "新会话";
     el.chatSubtitle.textContent = "选择左侧演示指令，或直接描述你的运维分析需求";
@@ -607,14 +624,16 @@
 
   function setStreaming(value) {
     state.streaming = value;
-    el.sendButton.disabled = value;
-    el.sendButton.textContent = value ? "生成中…" : "发送";
+    el.sendButton.disabled = false;
+    el.sendButton.textContent = value ? "停止" : "发送";
     el.input.disabled = value;
   }
 
   async function sendMessage(text) {
     const message = (text || "").trim();
-    if (!message || state.streaming) return;
+    if (!message || state.streaming || state.loading) return;
+    const version = ++state.version;
+    const sessionId = state.sessionId;
 
     if (el.stream.querySelector(".welcome-card")) {
       el.stream.innerHTML = "";
@@ -628,22 +647,23 @@
 
     state.abortController = new AbortController();
     let answer = "";
+    let terminal = false;
 
     try {
-      const response = await fetch("/api/chat", {
+      const response = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: state.sessionId, message: message }),
+        body: JSON.stringify({ session_id: sessionId, message: message }),
         signal: state.abortController.signal,
       });
 
       if (!response.ok || !response.body) {
         const raw = await response.text();
-        let detail = raw;
+        let detail = "";
         try {
-          detail = JSON.parse(raw).error || raw;
+          detail = JSON.parse(raw).error || "";
         } catch (err) {
-          /* 保留原始文本 */
+          /* 不把代理或网关的原始错误页面展示给用户。 */
         }
         throw new Error(detail || "HTTP " + response.status);
       }
@@ -654,6 +674,7 @@
 
       while (true) {
         const chunk = await reader.read();
+        if (version !== state.version) return;
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
 
@@ -670,7 +691,7 @@
               try {
                 handleEvent(JSON.parse(payload), ctx);
               } catch (err) {
-                console.error("SSE 解析失败", err, payload);
+                throw new Error("无法解析分析进度，请重新打开会话核对结果");
               }
             }
           }
@@ -678,10 +699,9 @@
         }
       }
 
-      if (ctx.bubble.classList.contains("typing")) {
-        finishAssistantMessage(ctx, answer || "（本次没有返回内容）");
-      }
+      if (!terminal) throw new Error("连接提前结束，分析结果尚未确认");
     } catch (err) {
+      if (version !== state.version) return;
       if (err.name === "AbortError") {
         finishAssistantMessage(ctx, answer || "（已中断）");
       } else {
@@ -689,17 +709,20 @@
         showToast("请求失败：" + err.message, true);
       }
     } finally {
-      setStreaming(false);
-      state.abortController = null;
-      await loadSessions();
-      scrollToBottom(false);
-      el.input.focus();
+      if (version === state.version) {
+        setStreaming(false);
+        state.abortController = null;
+        loadSessions();
+        scrollToBottom(false);
+        el.input.focus();
+      }
     }
 
     function handleEvent(event, context) {
+      if (version !== state.version || terminal) return;
       switch (event.type) {
         case "session":
-          if (event.session_id) {
+          if (event.session_id && (!sessionId || sessionId === event.session_id)) {
             state.sessionId = event.session_id;
             loadSessions();
           }
@@ -720,15 +743,18 @@
           answer = event.content || "";
           finishAssistantMessage(context, answer);
           break;
+        case "cancelled":
+          terminal = true;
+          finishAssistantMessage(context, "（已取消或超时）");
+          break;
         case "done":
-          if (event.session_id) {
-            state.sessionId = event.session_id;
-          }
+          terminal = true;
           if (!answer && context.bubble.classList.contains("typing")) {
             finishAssistantMessage(context, "（本次没有返回内容）");
           }
           break;
         case "error":
+          terminal = true;
           finishAssistantMessage(context, "**执行出错**：" + (event.message || "未知错误"));
           showToast(event.message || "执行出错", true);
           break;
@@ -748,7 +774,13 @@
     }
     if (info.ok) {
       const models = Array.isArray(info.models) ? info.models : [];
-      const name = models.length ? String(models[0]) : (info.model || "已连接");
+      const name = info.model || (models.length ? String(models[0]) : "已连接");
+      if (info.verified === false) {
+        el.llmBadge.className = "badge badge-warn";
+        el.llmText.textContent = "未验证";
+        el.llmBadge.title = info.note || "尚未验证所选模型";
+        return;
+      }
       el.llmBadge.className = "badge badge-ok";
       el.llmText.textContent = name.length > 22 ? name.slice(0, 22) + "…" : name;
       el.llmBadge.title = info.note || ("模型列表：" + models.join(", "));
@@ -768,8 +800,14 @@
   }
 
   function setLlmMode(provider) {
+    if (provider !== state.llmProvider) {
+      el.llmApiKey.value = "";
+      el.llmBaseUrl.value = provider === "gateway" ? "" : "http://127.0.0.1:8080/v1";
+      el.llmModel.value = provider === "gateway" ? "" : "Qwen3.5-9B";
+    }
     state.llmProvider = provider === "gateway" ? "gateway" : "local";
     const isGateway = state.llmProvider === "gateway";
+    el.llmApiKey.disabled = !isGateway;
     el.llmModeLocal.classList.toggle("active", !isGateway);
     el.llmModeGateway.classList.toggle("active", isGateway);
     el.llmBaseUrl.placeholder = isGateway
@@ -780,22 +818,25 @@
 
   function updateKeyHint(config) {
     if (state.llmProvider === "local") {
-      el.llmKeyHint.textContent = "本地模式可留空（默认使用 local 占位符）";
+      el.llmKeyHint.textContent = "本地模式只允许环回地址，不发送 API Key";
       return;
     }
     if (config && config.has_api_key) {
       el.llmKeyHint.textContent =
-        "已配置：" + (config.api_key_masked || "***") + "（留空则保留现有 Key）";
+        "已配置：" + (config.api_key_masked || "***") + "（仅原地址可留空，修改地址须重新输入）";
     } else {
       el.llmKeyHint.textContent = "请输入公司网关或模型服务商提供的 API Key";
     }
   }
 
   async function loadHealth() {
+    const version = ++state.healthVersion;
     try {
       const data = await requestJSON("/api/health");
+      if (version !== state.healthVersion) return;
       applyLlmHealth((data && data.llm) || {});
     } catch (err) {
+      if (version !== state.healthVersion) return;
       el.llmBadge.className = "badge badge-error";
       el.llmText.textContent = "检测失败";
       el.llmBadge.title = err.message;
@@ -803,8 +844,10 @@
   }
 
   async function loadLlmConfig() {
+    const version = ++state.configVersion;
     try {
       const data = await requestJSON("/api/llm/config");
+      if (version !== state.configVersion) return state.llmConfig;
       const cfg = (data && data.config) || null;
       if (!cfg) return null;
       state.llmConfig = cfg;
@@ -838,6 +881,7 @@
 
   async function saveLlmConfig(event) {
     event.preventDefault();
+    if (el.llmSave.disabled) return;
     const payload = {
       provider: state.llmProvider,
       base_url: el.llmBaseUrl.value.trim(),
@@ -858,16 +902,18 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      state.configVersion += 1;
+      state.healthVersion += 1;
       state.llmConfig = data.config || null;
       updateProviderTag((data.config && data.config.provider) || state.llmProvider);
-      applyLlmHealth(data.health || {});
+      if (data.ok) applyLlmHealth(data.health || {});
       el.llmApiKey.value = "";
       updateKeyHint(state.llmConfig);
       if (data.health && data.health.ok) {
         showToast(data.health.note || "模型配置已生效并连接成功", false);
         closeLlmModal();
       } else {
-        const msg = (data.health && data.health.error) || "配置已保存，但健康检查未通过";
+        const msg = (data.health && data.health.error) || "健康检查未通过，仍保留原配置";
         showToast(msg, true);
       }
     } catch (err) {
@@ -934,8 +980,8 @@
       const meta = document.createElement("div");
       meta.className = "ingest-file-meta";
       meta.textContent =
-        (item.line_count != null ? item.line_count : 0) +
-        " 条 · " +
+        (item.line_count != null ? item.line_count + " 条" : "未统计条数") +
+        " · " +
         formatBytes(item.size_bytes) +
         " · " +
         formatTime(item.updated_at);
@@ -1042,6 +1088,10 @@
 
   el.composer.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (state.streaming) {
+      state.abortController?.abort();
+      return;
+    }
     sendMessage(el.input.value);
   });
 
@@ -1087,6 +1137,9 @@
   el.llmModeGateway.addEventListener("click", function () {
     setLlmMode("gateway");
   });
+  el.llmBaseUrl.addEventListener("input", function () {
+    el.llmApiKey.value = "";
+  });
   el.llmResetLocal.addEventListener("click", function () {
     setLlmMode("local");
     el.llmBaseUrl.value = "http://127.0.0.1:8080/v1";
@@ -1121,12 +1174,34 @@
 
   /* ---------- 启动 ---------- */
 
-  loadLlmConfig();
-  loadHealth();
-  loadTools();
-  loadIngestFiles(false);
-  loadSessions();
-  setInterval(loadHealth, 30000);
+  async function initialize() {
+    try {
+      const data = await requestJSON("/api/sessions");
+      renderSessions(data.sessions || []);
+      el.login.hidden = true;
+      loadLlmConfig();
+      loadHealth();
+      loadTools();
+      loadIngestFiles(false);
+      el.input.focus();
+    } catch (err) {
+      if (el.login.hidden) showToast("控制台加载失败：" + err.message, true);
+      else el.loginError.textContent = "请输入有效的管理令牌，接入令牌不能登录";
+    }
+  }
+
+  el.loginForm.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    adminToken = el.adminToken.value.trim();
+    el.adminToken.value = "";
+    if (!/^[!-~]{24,}$/.test(adminToken)) {
+      adminToken = "";
+      el.loginError.textContent = "请输入至少 24 位可打印 ASCII 管理令牌，不含空格";
+      return;
+    }
+    await initialize();
+  });
+  initialize();
+  setInterval(function () { if (el.login.hidden) loadHealth(); }, 30000);
   autoResize();
-  el.input.focus();
 })();

@@ -18,6 +18,9 @@ from agent import AgentEngine, AlertIngestor, IngestConfig, LLMClient, LLMConfig
 from agent.tools import build_default_registry
 from web import create_server
 
+ADMIN = "test-ops-admin-token-0123456789"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 class LLMClientConfigTest(unittest.TestCase):
     def test_mask_api_key_variants(self) -> None:
@@ -167,11 +170,12 @@ class EnterpriseServerIntegrationTest(unittest.TestCase):
                 max_batch_size=50,
             )
         )
-        self.registry = build_default_registry([self.root / "logs"])
+        self.registry = build_default_registry([self.target_dir])
         self.engine = AgentEngine(self.llm, self.registry, self.store)
         self.server = create_server(
             "127.0.0.1",
             0,
+            admin_token=ADMIN,
             engine=self.engine,
             store=self.store,
             registry=self.registry,
@@ -199,6 +203,8 @@ class EnterpriseServerIntegrationTest(unittest.TestCase):
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
         req_headers = dict(headers or {})
+        if path.partition("?")[0] != "/api/ingest/alerts":
+            req_headers.setdefault("Authorization", f"Bearer {ADMIN}")
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -210,10 +216,11 @@ class EnterpriseServerIntegrationTest(unittest.TestCase):
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with OPENER.open(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def test_llm_config_routes(self) -> None:
         code, data = self._http("GET", "/api/llm/config")

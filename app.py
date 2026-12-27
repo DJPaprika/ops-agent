@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
 
 from agent import AgentEngine, AlertIngestor, IngestConfig, LLMClient, LLMConfig, SessionStore
 from agent.tools import build_default_registry
+from agent.tools.file_access import safe_root
 from web import create_server
+from web.access import validate_binding, validate_origin
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config.toml"
@@ -30,7 +34,7 @@ def resolve_path(value: str | Path) -> Path:
     candidate = Path(value)
     if candidate.is_absolute():
         return candidate
-    return (PROJECT_ROOT / candidate).resolve()
+    return PROJECT_ROOT / candidate
 
 
 def ensure_local_no_proxy() -> None:
@@ -46,9 +50,9 @@ def ensure_local_no_proxy() -> None:
 
 
 def _is_under_any_root(target: Path, roots: list[Path]) -> bool:
-    target_resolved = target.resolve()
+    target_resolved = safe_root(target)
     for root in roots:
-        root_resolved = root.resolve()
+        root_resolved = safe_root(root)
         if target_resolved == root_resolved or target_resolved.is_relative_to(root_resolved):
             return True
     return False
@@ -98,40 +102,6 @@ def build_application(
     )
     llm = LLMClient(llm_config)
 
-    db_path = resolve_path(server_section.get("db_path", "logs/ops_agent.db"))
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    store = SessionStore(db_path)
-
-    allowed_roots = [resolve_path(item) for item in agent_section.get("allowed_roots", ["sample_data", "logs"])]
-    target_dir = resolve_path(ingest_section.get("target_dir", "logs/ingested"))
-    if not _is_under_any_root(target_dir, allowed_roots):
-        allowed_roots.append(target_dir)
-    for root in allowed_roots:
-        root.mkdir(parents=True, exist_ok=True)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    ingest_token = os.environ.get("OPS_AGENT_INGEST_TOKEN")
-    if ingest_token is None:
-        ingest_token = str(ingest_section.get("token", ""))
-    ingest_config = IngestConfig(
-        enabled=bool(ingest_section.get("enabled", True)),
-        token=ingest_token.strip(),
-        target_dir=target_dir,
-        max_body_bytes=int(ingest_section.get("max_body_bytes", 2 * 1024 * 1024)),
-        max_batch_size=int(ingest_section.get("max_batch_size", 500)),
-    )
-    ingestor = AlertIngestor(ingest_config)
-
-    registry = build_default_registry(allowed_roots)
-
-    engine = AgentEngine(
-        llm=llm,
-        registry=registry,
-        store=store,
-        max_steps=int(agent_section.get("max_steps", 6)),
-        max_obs_chars=int(agent_section.get("max_obs_chars", 4000)),
-    )
-
     host = str(
         host_override
         if host_override is not None
@@ -144,17 +114,65 @@ def build_application(
         port = int(env_port)
     else:
         port = int(server_section.get("port", 8090))
-    server = create_server(
-        host,
-        port,
-        engine=engine,
-        store=store,
-        registry=registry,
-        llm=llm,
-        ingestor=ingestor,
-        project_root=PROJECT_ROOT,
-    )
-    return server, host, port
+    admin_token = os.environ.get("OPS_AGENT_ADMIN_TOKEN", "").strip()
+    ingest_enabled = ingest_section.get("enabled", True)
+    if not isinstance(ingest_enabled, bool):
+        raise ValueError("ingest.enabled 必须是布尔值")
+    ingest_token = ""
+    if ingest_enabled:
+        ingest_token = os.environ.get("OPS_AGENT_INGEST_TOKEN", str(ingest_section.get("token", ""))).strip()
+    validate_binding(host, admin_token, ingest_token)
+    public_origin = validate_origin(os.environ.get("OPS_AGENT_PUBLIC_ORIGIN", ""), admin_token)
+    db_path = resolve_path(server_section.get("db_path", "logs/ops_agent.db"))
+    target_dir = safe_root(resolve_path(ingest_section.get("target_dir", "logs/ingested")))
+    roots = agent_section.get("allowed_roots", ["sample_data", "logs/ingested"])
+    if not isinstance(roots, list) or not roots or not all(isinstance(s, str) and s.strip() for s in roots):
+        raise ValueError("请显式配置可读的业务日志目录")
+    allowed_roots = [safe_root(resolve_path(item)) for item in roots]
+    if ingest_enabled and not _is_under_any_root(target_dir, allowed_roots):
+        raise ValueError("接入目录必须位于显式配置的允许目录内")
+    if ingest_enabled and target_dir not in allowed_roots:
+        allowed_roots.append(target_dir)
+    if _is_under_any_root(db_path, allowed_roots):
+        raise ValueError("会话库不能位于工具白名单内，请将 logs 缩小到 logs/ingested")
+    ingestor = None
+    if ingest_enabled:
+        ingestor = AlertIngestor(IngestConfig(
+            token=ingest_token,
+            target_dir=target_dir,
+            max_body_bytes=int(ingest_section.get("max_body_bytes", 2 * 1024 * 1024)),
+            max_batch_size=int(ingest_section.get("max_batch_size", 500)),
+        ))
+        target_dir.mkdir(parents=True, exist_ok=True)
+    elif not target_dir.exists():
+        # 关闭接入后不应为了默认配置强制创建写入目录。
+        allowed_roots = [root for root in allowed_roots if root != target_dir]
+    for root in allowed_roots:
+        if not root.is_dir():
+            raise ValueError("配置的只读日志根目录不存在")
+    registry = build_default_registry(allowed_roots)
+    store = SessionStore(db_path)
+    try:
+        engine = AgentEngine(
+            llm=llm, registry=registry, store=store,
+            max_steps=int(agent_section.get("max_steps", 6)),
+            max_obs_chars=int(agent_section.get("max_obs_chars", 4000)),
+            turn_timeout=float(agent_section.get("turn_timeout", 240)),
+        )
+        server = create_server(
+            host, port, engine=engine, store=store, registry=registry, llm=llm,
+            ingestor=ingestor, project_root=PROJECT_ROOT, admin_token=admin_token,
+            public_origin=public_origin,
+            max_connections=int(server_section.get("max_connections", 32)),
+            max_chats=int(server_section.get("max_chats", 2)),
+            io_timeout=float(server_section.get("io_timeout", 10)),
+            ingest_per_minute=int(ingest_section.get("per_minute", 60)),
+            ingest_bytes_per_minute=int(ingest_section.get("bytes_per_minute", 32 * 1024 * 1024)),
+        )
+    except BaseException:
+        store.close()
+        raise
+    return server, host, server.server_port
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -187,16 +205,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[错误] 初始化失败: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[信息] OpsAgent 已启动: http://{host}:{port}")
-    print("[信息] 按 Ctrl+C 停止服务")
+    print(f"[信息] OpsAgent 0.2.0 已启动: http://{host}:{port}", flush=True)
+    stopping = threading.Event()
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    worker = threading.Thread(target=server.serve_forever, name="ops-http")
+    worker.start()
     try:
-        server.serve_forever()
+        while worker.is_alive() and not stopping.wait(0.5):
+            pass
     except KeyboardInterrupt:
-        print("\n[信息] 收到中断信号，正在关闭…")
+        stopping.set()
     finally:
+        signal.signal(signal.SIGTERM, previous)
         server.shutdown()
+        worker.join()
         server.server_close()
-    return 0
+        if not server.drain():
+            print("[警告] 等待分析任务退出超时，未完成回合将在下次启动时标记为失败", file=sys.stderr)
+        else:
+            server.store.close()
+    return 0 if stopping.is_set() else 1
 
 
 if __name__ == "__main__":

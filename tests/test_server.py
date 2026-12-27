@@ -17,6 +17,9 @@ from agent.storage import SessionStore
 from agent.tools import ToolSpec, ToolRegistry
 from web.server import create_server
 
+ADMIN = "test-ops-admin-token-0123456789"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 class FakeLLM:
     """可控的假 LLM：第一次返回工具调用，第二次返回最终答案。"""
@@ -76,6 +79,7 @@ class ServerTestCase(unittest.TestCase):
         cls.server = create_server(
             "127.0.0.1",
             0,
+            admin_token=ADMIN,
             engine=cls.engine,
             store=cls.store,
             registry=cls.registry,
@@ -104,12 +108,12 @@ class ServerTestCase(unittest.TestCase):
 
     def request(self, path: str, method: str = "GET", payload: dict | None = None):
         data = None
-        headers = {}
+        headers = {"Authorization": f"Bearer {ADMIN}"}
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url(path), data=data, headers=headers, method=method)
-        return urllib.request.urlopen(request, timeout=10)
+        return OPENER.open(request, timeout=10)
 
     def read_json(self, response) -> dict:
         with response:
@@ -138,6 +142,7 @@ class ServerTestCase(unittest.TestCase):
         for bad in ("/static/../server.py", "/static/%2e%2e/server.py", "/static/secret.txt"):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 self.request(bad)
+            ctx.exception.close()
             self.assertEqual(ctx.exception.code, 404)
 
     def test_health_endpoint(self) -> None:
@@ -171,10 +176,12 @@ class ServerTestCase(unittest.TestCase):
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.request(f"/api/sessions/{created['id']}")
+        ctx.exception.close()
         self.assertEqual(ctx.exception.code, 404)
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.request(f"/api/sessions/{created['id']}", method="DELETE")
+        ctx.exception.close()
         self.assertEqual(ctx.exception.code, 404)
 
     def test_chat_streams_sse_frames(self) -> None:
@@ -182,10 +189,10 @@ class ServerTestCase(unittest.TestCase):
         request = urllib.request.Request(
             self.url("/api/chat"),
             data=json.dumps({"session_id": session["id"], "message": "请分析日志"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {ADMIN}"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with OPENER.open(request, timeout=15) as response:
             self.assertEqual(response.status, 200)
             self.assertIn("text/event-stream", response.headers["Content-Type"])
             self.assertEqual(response.headers["Cache-Control"], "no-cache")
@@ -218,10 +225,10 @@ class ServerTestCase(unittest.TestCase):
         request = urllib.request.Request(
             self.url("/api/chat"),
             data=json.dumps({"message": "自动建会话"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {ADMIN}"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with OPENER.open(request, timeout=15) as response:
             raw = response.read().decode("utf-8")
         frames = [line[len("data:"):].strip() for line in raw.splitlines() if line.startswith("data:")]
         first = json.loads(frames[0])
@@ -236,16 +243,19 @@ class ServerTestCase(unittest.TestCase):
                 method="POST",
                 payload={"session_id": "does-not-exist", "message": "你好"},
             )
+        ctx.exception.close()
         self.assertEqual(ctx.exception.code, 404)
 
     def test_chat_empty_message_returns_400(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.request("/api/chat", method="POST", payload={"message": "   "})
+        ctx.exception.close()
         self.assertEqual(ctx.exception.code, 400)
 
     def test_unknown_route_returns_404(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.request("/api/unknown")
+        ctx.exception.close()
         self.assertEqual(ctx.exception.code, 404)
 
 
@@ -264,6 +274,7 @@ class ChatErrorEventTest(unittest.TestCase):
         self.server = create_server(
             "127.0.0.1",
             0,
+            admin_token=ADMIN,
             engine=self.engine,
             store=self.store,
             registry=self.registry,
@@ -284,10 +295,10 @@ class ChatErrorEventTest(unittest.TestCase):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/chat",
             data=json.dumps({"session_id": session["id"], "message": "触发错误"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {ADMIN}"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with OPENER.open(request, timeout=15) as response:
             raw = response.read().decode("utf-8")
         frames = [line[len("data:"):].strip() for line in raw.splitlines() if line.startswith("data:")]
         events = [json.loads(frame) for frame in frames]

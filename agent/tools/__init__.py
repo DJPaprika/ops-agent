@@ -7,9 +7,29 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import threading
+import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from .file_access import display_path, open_allowed_text, resolve_allowed_path, safe_root
+
+# 在任务真正退出后才释放名额。等待超时不能回收一个仍在执行的工作线程。
+_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ops-tool")
+_SLOTS = threading.BoundedSemaphore(4)
+_BUDGET: ContextVar[tuple[float, threading.Event | None] | None] = ContextVar(
+    "tool_budget", default=None
+)
+
+
+def check_cancelled() -> None:
+    budget = _BUDGET.get()
+    if budget is not None:
+        deadline, stop = budget
+        if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+            raise TimeoutError("工具执行已取消或超时")
 
 
 @dataclass
@@ -60,7 +80,8 @@ class ToolRegistry:
             for spec in self._specs.values()
         ]
 
-    def execute(self, name: str, arguments: dict[str, Any] | str) -> dict[str, Any]:
+    def execute(self, name: str, arguments: dict[str, Any] | str, *,
+                stop: threading.Event | None = None, deadline: float | None = None) -> dict[str, Any]:
         """执行指定工具，统一返回 {"ok": bool, ...} 结构，永不向调用方抛异常。"""
         spec = self._specs.get(name)
         if spec is None:
@@ -68,24 +89,74 @@ class ToolRegistry:
 
         try:
             args = self._parse_arguments(arguments)
+            self._validate_arguments(spec, args)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        until = time.monotonic() + spec.timeout_seconds
+        if deadline is not None:
+            until = min(until, deadline)
+
+        def work() -> Any:
+            token = _BUDGET.set((until, stop))
+            try:
+                check_cancelled()
+                return spec.handler(args)
+            finally:
+                _BUDGET.reset(token)
+
+        if not _SLOTS.acquire(blocking=False):
+            return {"ok": False, "error": "工具执行繁忙，请稍后重试"}
         try:
-            future = executor.submit(spec.handler, args)
-            result = future.result(timeout=spec.timeout_seconds)
-        except concurrent.futures.TimeoutError:
+            future = _POOL.submit(work)
+        except RuntimeError:
+            _SLOTS.release()
+            return {"ok": False, "error": "工具执行器已关闭"}
+        future.add_done_callback(lambda _: _SLOTS.release())
+        try:
+            while True:
+                if stop is not None and stop.is_set():
+                    future.cancel()
+                    return {"ok": False, "error": "工具已取消"}
+                left = until - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                if concurrent.futures.wait([future], timeout=min(left, 0.1)).done:
+                    return {"ok": True, "result": future.result()}
+        except TimeoutError:
             future.cancel()
-            return {
-                "ok": False,
-                "error": f"工具 {name} 执行超时(>{spec.timeout_seconds}秒)",
-            }
-        except Exception as exc:  # noqa: BLE001 - 工具异常需统一转成错误结构
-            return {"ok": False, "error": str(exc)}
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
-        return {"ok": True, "result": result}
+            return {"ok": False, "error": f"工具 {name} 执行超时"}
+        except OSError as exc:
+            # 绝对路径、系统账号等详细信息不发给模型。
+            return {"ok": False, "error": exc.strerror or (str(exc) if not exc.filename else "文件不可用")}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:256]}
+
+    @staticmethod
+    def _validate_arguments(spec: ToolSpec, args: dict[str, Any]) -> None:
+        """仅校验当前五个内置工具实际用到的 Schema 子集。"""
+        schema = spec.parameters
+        if spec.name == "generate_incident_report" and "summary_data" in args:
+            # 结果引用已由引擎兑换；程序内调用也可以直接传统计字典。
+            if not isinstance(args.get("title"), str) or not isinstance(args["summary_data"], (dict, str)):
+                raise ValueError("报告需要标题和结构化统计结果")
+            if set(args) - {"title", "summary_data", "shift"}:
+                raise ValueError("报告参数包含未知字段")
+        elif spec.name == "generate_incident_report":
+            raise ValueError("统计引用只能在所属分析回合内使用")
+        else:
+            if any(name not in args for name in schema.get("required", [])):
+                raise ValueError("缺少工具必填参数")
+            if schema.get("additionalProperties") is False and set(args) - schema.get("properties", {}).keys():
+                raise ValueError("工具参数包含未知字段")
+        for name, rule in schema.get("properties", {}).items():
+            if name not in args:
+                continue
+            value = args[name]
+            if rule.get("type") == "string" and not isinstance(value, str):
+                raise ValueError(f"{name} 必须为字符串")
+            if rule.get("type") == "integer" and type(value) is not int:
+                raise ValueError(f"{name} 必须为整数")
 
     @staticmethod
     def _parse_arguments(arguments: dict[str, Any] | str) -> dict[str, Any]:
@@ -112,60 +183,6 @@ class ToolRegistry:
         )
 
 
-def resolve_allowed_path(
-    file_path: str | Path, allowed_roots: list[Path]
-) -> Path:
-    """把路径解析为绝对路径，并校验其位于任一允许的根目录内。
-
-    相对路径会依次尝试基于当前工作目录与各允许根目录解析；
-    解析结果若逃逸出全部根目录则抛出 PermissionError。
-    """
-    if file_path is None or str(file_path).strip() == "":
-        raise ValueError("路径不能为空")
-
-    resolved_roots: list[Path] = []
-    for root in allowed_roots or []:
-        try:
-            resolved_roots.append(Path(root).expanduser().resolve())
-        except OSError:
-            continue
-    if not resolved_roots:
-        raise PermissionError("未配置允许访问的根目录")
-
-    raw = Path(str(file_path).strip()).expanduser()
-    candidates: list[Path] = []
-    if raw.is_absolute():
-        candidates.append(raw)
-    else:
-        candidates.append(Path.cwd() / raw)
-        candidates.extend(root / raw for root in resolved_roots)
-
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        for root in resolved_roots:
-            if resolved == root or resolved.is_relative_to(root):
-                return resolved
-
-    raise PermissionError(f"路径不在允许的根目录内: {file_path}")
-
-
-def display_path(resolved: Path, allowed_roots: list[Path]) -> str:
-    """把绝对路径转成相对某个允许根目录的展示路径。"""
-    for root in allowed_roots or []:
-        try:
-            root_resolved = Path(root).expanduser().resolve()
-        except OSError:
-            continue
-        if resolved == root_resolved:
-            return "."
-        if resolved.is_relative_to(root_resolved):
-            return resolved.relative_to(root_resolved).as_posix()
-    return resolved.as_posix()
-
-
 def kwargs_handler(func: Callable[..., Any]) -> Callable[[dict[str, Any]], Any]:
     """把按关键字参数定义的函数适配成接收单个参数字典的 handler。"""
 
@@ -182,7 +199,7 @@ def build_default_registry(allowed_roots: list[str | Path]) -> ToolRegistry:
     from .local_ops import build_local_ops_tool_specs
     from .security_logs import build_security_tool_specs
 
-    roots = [Path(root).expanduser() for root in allowed_roots or []]
+    roots = [safe_root(Path(root)) for root in allowed_roots or []]
     registry = ToolRegistry()
     for spec in build_security_tool_specs(roots):
         registry.register(spec)
