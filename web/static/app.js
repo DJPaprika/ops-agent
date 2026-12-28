@@ -640,9 +640,28 @@
     el.input.disabled = value;
   }
 
+  function describeTarget(cfg) {
+    const target = (cfg.base_url || "") + "（模型 " + (cfg.model || "") + "）";
+    return cfg.provider === "gateway"
+      ? "外部网关 " + target + "，继续发送将把对话内容发往该地址"
+      : "本地模型 " + target;
+  }
+
   async function sendMessage(text) {
     const message = (text || "").trim();
     if (!message || state.streaming || state.loading) return;
+    // 未取得目标配置时不发送正文。保留草稿，等用户看到目标后手动重发。
+    if (state.serverConfigVersion == null) {
+      const view = state.version;
+      const cfg = await loadLlmConfig();
+      if (view !== state.version) return;
+      if (!cfg || state.serverConfigVersion == null) {
+        showToast("无法确认模型配置，消息未发送，请稍后重试。", true);
+      } else {
+        showToast("当前目标为" + describeTarget(cfg) + "。请确认后重新发送。", true);
+      }
+      return;
+    }
     const version = ++state.version;
     const sessionId = state.sessionId;
 
@@ -661,14 +680,7 @@
     let terminal = false;
 
     try {
-      if (state.serverConfigVersion == null) {
-        await loadLlmConfig();
-        if (version !== state.version) return;
-      }
-      const reqBody = { session_id: sessionId, message: message };
-      if (state.serverConfigVersion != null) {
-        reqBody.expected_config_version = state.serverConfigVersion;
-      }
+      const reqBody = { session_id: sessionId, message, expected_config_version: state.serverConfigVersion };
       const response = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -678,6 +690,7 @@
 
       if (!response.ok || !response.body) {
         const raw = await response.text();
+        if (version !== state.version) return;
         let parsed = null;
         let detail = "";
         try {
@@ -688,6 +701,7 @@
         }
         if (response.status === 409 && parsed && parsed.code === "llm_config_changed") {
           const nextCfg = parsed.config || null;
+          state.configVersion += 1;
           if (nextCfg) {
             state.llmConfig = nextCfg;
             if (Number.isInteger(nextCfg.config_version) && nextCfg.config_version >= 1) {
@@ -698,11 +712,7 @@
           loadHealth();
           el.input.value = message;
           autoResize();
-          const targetDesc = nextCfg
-            ? (nextCfg.provider === "gateway"
-              ? "外部网关 " + (nextCfg.base_url || "") + "（模型 " + (nextCfg.model || "") + "），继续发送将把对话内容发往该地址"
-              : "本地模型 " + (nextCfg.base_url || "") + "（模型 " + (nextCfg.model || "") + "）")
-            : "新模型配置";
+          const targetDesc = nextCfg ? describeTarget(nextCfg) : "新模型配置";
           const notice = "模型配置已变更为" + targetDesc + "。消息已保留在输入框，请确认后再重新发送。";
           finishAssistantMessage(ctx, notice);
           showToast(notice, true);
@@ -812,11 +822,16 @@
 
   function applyLlmHealth(llm) {
     const info = llm || {};
-    if (Number.isInteger(info.config_version) && info.config_version >= 1) {
-      state.serverConfigVersion = info.config_version;
-    }
     if (info.provider) {
       updateProviderTag(info.provider);
+    }
+    // 轮询仅展示状态，不能替用户接受其他页面刚切换的数据发送目标。
+    if (state.serverConfigVersion != null && Number.isInteger(info.config_version)
+        && state.serverConfigVersion !== info.config_version) {
+      el.llmBadge.className = "badge badge-warn";
+      el.llmText.textContent = "配置已变更";
+      el.llmBadge.title = "请确认发送目标。" + describeTarget(info);
+      return;
     }
     if (info.ok) {
       const models = Array.isArray(info.models) ? info.models : [];
@@ -897,7 +912,7 @@
       const cfg = (data && data.config) || null;
       if (!cfg) return null;
       state.llmConfig = cfg;
-      if (Number.isInteger(cfg.config_version) && cfg.config_version >= 1) {
+      if (state.serverConfigVersion == null && Number.isInteger(cfg.config_version) && cfg.config_version >= 1) {
         state.serverConfigVersion = cfg.config_version;
       }
       updateProviderTag(cfg.provider || "local");
@@ -954,7 +969,7 @@
       state.configVersion += 1;
       state.healthVersion += 1;
       state.llmConfig = data.config || null;
-      if (state.llmConfig && Number.isInteger(state.llmConfig.config_version) && state.llmConfig.config_version >= 1) {
+      if (data.ok && state.llmConfig && Number.isInteger(state.llmConfig.config_version) && state.llmConfig.config_version >= 1) {
         state.serverConfigVersion = state.llmConfig.config_version;
       }
       updateProviderTag((data.config && data.config.provider) || state.llmProvider);

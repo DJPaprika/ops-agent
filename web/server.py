@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from agent.llm_client import ModelServiceError
 from agent.storage import SessionBusy
+from agent.tools.security_logs import strict_alert_object
 from .access import AccessPolicy, IngestWindow, validate_binding
 
 if TYPE_CHECKING:  # 仅用于类型标注，避免运行期与 agent 包耦合
@@ -244,7 +245,7 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _read_json_body(self, max_bytes: int = 16384, allow_list: bool = False) -> Any:
+    def _read_json_body(self, max_bytes: int = 16384, *, ingest: bool = False) -> Any:
         lengths = self.headers.get_all("Content-Length", [])
         if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
             raise RequestError(400, "需要唯一的 Content-Length，不支持分块上传")
@@ -256,7 +257,7 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         if length and (self.headers.get_content_type() != "application/json" or
                        len(self.headers.get_all("Content-Type", [])) != 1):
             raise RequestError(415, "仅接受 application/json")
-        if allow_list and not self.app.ingest_window.allow(length):
+        if ingest and not self.app.ingest_window.allow(length):
             raise RequestError(429, "超过每分钟接入批次或字节配额")
         raw = self.rfile.read(length)
         self._received = True
@@ -266,12 +267,15 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
         if length == 0:
             return {}
         try:
-            data = json.loads(raw.decode("utf-8"), parse_constant=_invalid_number)
+            data = json.loads(
+                raw.decode("utf-8"), parse_constant=_invalid_number,
+                object_pairs_hook=strict_alert_object if ingest else None,
+            )
             # JSON 转义的孤立代理项和浮点溢出不能交给持久化层或 SSE。
             json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, RecursionError) as exc:
             raise RequestError(400, "无效的 UTF-8 JSON") from exc
-        if not isinstance(data, dict) and not (allow_list and isinstance(data, list)):
+        if not isinstance(data, dict) and not (ingest and isinstance(data, list)):
             raise RequestError(400, "请求体结构错误")
         return data
 
@@ -468,7 +472,7 @@ class OpsAgentRequestHandler(BaseHTTPRequestHandler):
             return
         payload = self._read_json_body(
             max_bytes=ingestor.config.max_body_bytes,
-            allow_list=True,
+            ingest=True,
         )
         params = parse_qs(query_string or "", max_num_fields=16)
         source_override = params.get("source", [None])[0]

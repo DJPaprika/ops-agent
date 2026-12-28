@@ -448,6 +448,29 @@ class HttpGuardsIntegrationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 AccessPolicy(ADMIN_TOKEN, origin)
 
+    def test_ingest_alerts_rejects_duplicate_status_keys(self) -> None:
+        # 原始 JSON 中重复 status 键应返回 400，且整批拒绝不写文件
+        single = b'{"host": "H2", "alert_type": "av", "status": "open", "status": "closed"}'
+        batch = (
+            b'{"alerts": ['
+            b'{"host": "H1", "status": "open"}, '
+            b'{"host": "H2", "alert_type": "av", "status": "open", "status": "closed"}'
+            b']}'
+        )
+        server = self.launch()
+        for case_name, payload in (("单条告警", single), ("包装批次", batch)):
+            with self.subTest(case=case_name):
+                status, body = self.request(
+                    server,
+                    "POST",
+                    "/api/ingest/alerts",
+                    body=payload,
+                    headers={**INGEST_AUTH, "Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 400)
+                self.assertIs(body.get("ok"), False)
+                self.assertEqual(self.ingest_files(), [])
+
     def test_chat_rejects_stale_config_version_with_409(self) -> None:
         """配置版本变化后，携带旧版本的聊天请求必须返回 409 且不创建会话或调用模型。"""
         from unittest import mock
@@ -472,7 +495,7 @@ class HttpGuardsIntegrationTest(unittest.TestCase):
         status, cfg_res = self.request(server, "GET", "/api/llm/config", headers=ADMIN_AUTH)
         self.assertEqual(status, 200)
         old_ver = cfg_res["config"]["config_version"]
-        self.assertEqual(old_ver, 1)
+        self.assertEqual(old_ver, real_llm.get_config_version())
 
         real_llm.update_config(model="Qwen3.5-9B-alt")
         with mock.patch.object(real_llm, "chat") as chat_mock:
@@ -485,7 +508,7 @@ class HttpGuardsIntegrationTest(unittest.TestCase):
             chat_mock.assert_not_called()
         self.assertEqual(status, 409)
         self.assertEqual(body["code"], "llm_config_changed")
-        self.assertEqual(body["config"]["config_version"], 2)
+        self.assertEqual(body["config"]["config_version"], old_ver + 1)
         self.assertEqual(body["config"]["model"], "Qwen3.5-9B-alt")
         self.assertEqual(self.store.list_sessions(), [])
 

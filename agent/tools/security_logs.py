@@ -51,8 +51,8 @@ _OUTBOUND_EVIDENCE_FIELDS = ("alert_type", "detail", "source_path")
 _GROUP_FIELDS = ("alert_type", "severity", "status", "host")
 
 
-def _strict_object_pairs(pairs: list[tuple[Any, Any]]) -> dict[str, Any]:
-    """严格检查 JSON 对象内重复键（含已知别名键大小写归一冲突）。"""
+def strict_alert_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Webhook 与 JSONL 共用，在解码为字典前拒绝重复键。"""
     obj: dict[str, Any] = {}
     seen_raw: set[str] = set()
     seen_alias: set[str] = set()
@@ -182,7 +182,7 @@ def _rows(handle: TextIO, suffix: str) -> Iterator[dict[str, Any] | list[tuple[A
         if not line.strip():
             continue
         try:
-            item = json.loads(line, object_pairs_hook=_strict_object_pairs)
+            item = json.loads(line, object_pairs_hook=strict_alert_object)
         except (ValueError, RecursionError):
             item = None
         yield item if isinstance(item, dict) else None

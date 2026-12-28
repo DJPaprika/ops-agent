@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -286,7 +287,8 @@ class LLMClient:
         self._lock = threading.Lock()
         self._update_lock = threading.Lock()
         self.config = config
-        self._config_version = 1
+        # 重启后旧页面仍可能持有管理令牌。随机起点避免复用旧版本，并为 JS 安全整数留出递增空间。
+        self._config_version = secrets.randbits(48) + 1
 
     # ------------------------------------------------------------------
     # 配置快照、脱敏与热切换

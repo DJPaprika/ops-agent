@@ -1,9 +1,11 @@
 # OpsAgent · 本地运维与安全日志分析助手
 
 基于 **ReAct 循环 + 只读工具注册表 + SSE 流式界面** 的本地运维 / 安全日志分析控制台。
-v0.2.0 使用 Python **3.11+** 标准库和原生 HTML、CSS、JavaScript。运行服务无需安装第三方包。
+v0.2.1 使用 Python **3.11+** 标准库和原生 HTML、CSS、JavaScript。运行服务无需安装第三方包。
 
-[v0.2.0 验收报告与升级注意事项](docs/v0.2.0-acceptance.md)
+**v0.2.1 收口版请使用 `main` 分支。** 已发布的 `v0.2.1` 标签保留原提交 `12c3cf8`。本分支另外补齐了 Webhook 重复键检查，以及跨页面、服务重启后的模型发送目标确认。
+
+历史版本 [v0.2.0 验收报告与升级注意事项](docs/v0.2.0-acceptance.md)
 
 默认使用本机模型。**切换到外部 HTTPS 网关后，当前消息、近期对话和工具返回的日志片段会发往该网关。** 详见「安全边界与数据外发」。
 
@@ -220,6 +222,7 @@ OPS_AGENT_INGEST_TOKEN=
 - **推送接口**：`POST /api/ingest/alerts?source=<来源名>`（使用接入令牌，不使用管理令牌）
   - 支持 `Authorization: Bearer <YOUR_INGEST_TOKEN>` 或 `X-API-Key: <YOUR_INGEST_TOKEN>` 鉴权。
   - 支持三种 JSON 请求体：单条告警对象、告警数组，或含 `alerts`/`events`/`data`/`records` 的包装对象；每条告警至少包含一个可识别的业务字段。
+  - JSON 对象内出现重复键，或同一业务字段的别名取值冲突时，整批返回 `400`，不写入任何记录。
   - 来源名会做文件名安全消毒；默认上限：请求体 `2 MiB`、单批 `500` 条、每分钟 `60` 批 / `32 MiB`（可在 `config.toml` 的 `[ingest]` 调整）。
 - **清单查询**：`GET /api/ingest/files`（需要管理凭据或本地 Cookie；前端侧栏点击「EDR 接入」可查看文件列表并一键发起分析）。
 - **落盘位置**：默认 `logs/ingested/`，必须位于 `agent.allowed_roots` 内，仅追加写入 `.jsonl` 文件，不接受路径穿越或非法文件名。
@@ -332,6 +335,11 @@ python -m compileall -q app.py agent web tests
 测试覆盖告警解析与报告生成、路径穿越与文件边界、链接/硬链接与大小限制、工具超时与取消语义、ReAct 多步事件序列与 `result_id` 引用、SQLite 持久化与事务迁移、SSE 断开与流式传输、`<think>` / `<tool_call>` 兜底解析、`max_steps` 上限、Web 路由与鉴权、模型 / 公司网关热切换（脱敏与鉴权）、EDR Webhook 端到端接入，以及 Linux `/proc` 采集兼容等。
 
 ## 更新记录
+
+- **v0.2.1（2026-12-28）**
+  - 告警字段冲突或证据不足时，报告标注无法判断。同批可生成多份报告，日志尾部预览优先保留最新记录。
+  - 拦截网关响应中的密钥回显，修复经 HTTP 代理连接时 TLS 握手超时过短的问题。
+  - 修复切换模型和删除会话时的竞态。`GET /api/llm/config` 返回 `config.config_version`。调用 `POST /api/chat` 时可传入 `expected_config_version`，版本不符时返回 HTTP 409 和 `llm_config_changed`。请确认发送目标后再手动重发。
 
 - **v0.2.0 访问控制、会话一致性与告警统计**：
   - 新增本地 Cookie 模式与独立管理令牌 / 接入令牌双凭据体系；非回环监听强制要求至少 24 位独立 `OPS_AGENT_ADMIN_TOKEN`，EDR 接入使用独立 `OPS_AGENT_INGEST_TOKEN`。

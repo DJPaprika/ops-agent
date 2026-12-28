@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[错误] 初始化失败: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[信息] OpsAgent 0.2.0 已启动: http://{host}:{port}", flush=True)
+    print(f"[信息] OpsAgent 0.2.1 已启动: http://{host}:{port}", flush=True)
     stopping = threading.Event()
     previous = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())

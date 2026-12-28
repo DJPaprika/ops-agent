@@ -91,6 +91,7 @@ test("切换会话中止旧请求，迟到的 SSE 内容和结束事件不得覆
     return response({ sessions: [] });
   };
   state.sessionId = "A";
+  state.serverConfigVersion = 1;
   const request = sendMessage("问 A");
   await active.wait;
   await openSession("B");
@@ -203,6 +204,73 @@ test("加载 A 中途删除 A，迟到的历史响应不得复活已删除会话
   await openA;
   assert.equal(state.sessionId, null);
   assert.equal(el.chatTitle.textContent, "新会话");
+});
+
+test("加载健康信息不会自动确认新的服务端配置版本", async () => {
+  const env = setup();
+  const { state, loadHealth } = env.api;
+  state.serverConfigVersion = 1;
+  env.fetch = async (url) => {
+    if (url === "/api/health") {
+      return response({ llm: { ok: true, provider: "gateway", model: "gw", config_version: 2 } });
+    }
+    return response({ sessions: [] });
+  };
+  await loadHealth();
+  assert.equal(state.serverConfigVersion, 1);
+});
+
+test("配置接口失败时不发送聊天请求且保留输入", async () => {
+  const env = setup();
+  const { state, el, sendMessage } = env.api;
+  state.serverConfigVersion = null;
+  el.input.value = "草稿";
+  let chatCalls = 0;
+  env.fetch = async (url) => {
+    if (url === "/api/llm/config") {
+      throw new Error("config failed");
+    }
+    if (url === "/api/chat") {
+      chatCalls += 1;
+    }
+    return response({ sessions: [] });
+  };
+  await sendMessage("草稿");
+  assert.equal(chatCalls, 0);
+  assert.equal(el.input.value, "草稿");
+});
+
+test("会话切换后迟到的 409 不覆盖输入与配置版本", async () => {
+  const env = setup();
+  const { state, el, sendMessage, openSession } = env.api;
+  state.serverConfigVersion = 1;
+  const ready = gate();
+  const late = gate();
+  env.fetch = async (url) => {
+    if (url === "/api/chat") {
+      return {
+        ok: false,
+        status: 409,
+        text: async () => {
+          ready.release();
+          await late.wait;
+          return JSON.stringify({ code: "llm_config_changed", config: { config_version: 2, provider: "gateway", model: "other" } });
+        },
+      };
+    }
+    if (url === "/api/sessions/B") {
+      return session("B");
+    }
+    return response({ sessions: [] });
+  };
+  const pending = sendMessage("旧草稿");
+  await ready.wait;
+  await openSession("B");
+  el.input.value = "新草稿";
+  late.release();
+  await pending;
+  assert.equal(el.input.value, "新草稿");
+  assert.equal(state.serverConfigVersion, 1);
 });
 
 test("聊天返回 409 llm_config_changed 时更新配置版本、保留输入且不自动重发", async () => {

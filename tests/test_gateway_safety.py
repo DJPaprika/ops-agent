@@ -398,25 +398,36 @@ class GatewaySafetyTest(unittest.TestCase):
         self.assertEqual(candidate.provider, "local")
         self.assertEqual(candidate.api_key, "local")
 
+    def test_config_version_is_random_on_client_init(self) -> None:
+        """客户端初始化时应生成随机正整数配置版本，避免重启后旧页面命中新版本。"""
+        with mock.patch("agent.llm_client.secrets.randbits", side_effect=[0, 1 << 47]):
+            client = LLMClient(LLMConfig())
+            restarted = make_gateway_client()
+
+        self.assertNotEqual(client.get_config_version(), restarted.get_config_version())
+        self.assertTrue(0 < client.get_config_version() < 2**53)
+        self.assertTrue(0 < restarted.get_config_version() < 2**53)
+        self.assertEqual(client.get_public_config()["config_version"], client.get_config_version())
+
     def test_config_version_increments_only_on_effective_change(self) -> None:
         client = make_gateway_client()
-        self.assertEqual(client.get_config_version(), 1)
-        self.assertEqual(client.get_public_config()["config_version"], 1)
+        initial = client.get_config_version()
+        self.assertEqual(client.get_public_config()["config_version"], initial)
 
         updated = client.update_config(model="corp-model-v2")
-        self.assertEqual(updated["config_version"], 2)
+        self.assertEqual(updated["config_version"], initial + 1)
 
         health_fail = {"ok": False, "error": "探测失败"}
         with mock.patch.object(LLMClient, "health_check", return_value=health_fail):
             res = client.configure_checked(model="corp-model-bad")
         self.assertFalse(res["ok"])
-        self.assertEqual(res["config"]["config_version"], 2)
+        self.assertEqual(res["config"]["config_version"], initial + 1)
 
         health_ok = {"ok": True, "models": ["corp-model-v3"], "verified": True}
         with mock.patch.object(LLMClient, "health_check", return_value=health_ok):
             res = client.configure_checked(model="corp-model-v3")
         self.assertTrue(res["ok"])
-        self.assertEqual(res["config"]["config_version"], 3)
+        self.assertEqual(res["config"]["config_version"], initial + 2)
 
     def test_special_char_key_blocked_in_models_dict_key_and_tool_args(self) -> None:
         special_key = 'sk-"quoted"\\slash-012345'
